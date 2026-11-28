@@ -1,0 +1,166 @@
+From b05c123276608f7c85c4fed8adc5a1d03d2e64eb Mon Sep 17 00:00:00 2001
+From: Andrei Lepikhov <andrei.lepikhov@pgedge.com>
+Date: Thu, 26 Nov 2026 22:35:44 +0100
+Subject: [PATCH 1/3] Split the result-building part out of make_result_safe()
+
+Move the part of make_result_safe() that builds a finite value -- strip the
+zeroes, choose the header format, allocate, copy the digits -- into
+numeric_build_result().  It takes the digits and the other fields of a value
+one by one and is forced inline, so that code which has no NumericVar at hand
+can build a result without filling one in, and without paying for a call.  The
+fast paths for arithmetic on short operands, which follow, are such code.
+
+While at it, make that code a little cheaper.  The overflow check used to read
+weight and dscale back from the header just built; it now tests their ranges
+directly, and only for the long format, since the short one is chosen just for
+values that fit it.  The digits are copied with a loop when there are at most
+16 of them, rather than with a memcpy() of variable length.
+
+This saves about 1 percent over a set of 201 queries on numeric columns, and 1
+to 2 percent on count(a + b) over two million rows of numeric(12,2) and
+numeric(8,3).
+---
+ src/backend/utils/adt/numeric.c | 84 ++++++++++++++++++++++++++-------
+ 1 file changed, 66 insertions(+), 18 deletions(-)
+
+diff --git a/src/backend/utils/adt/numeric.c b/src/backend/utils/adt/numeric.c
+index ff6dec42010..b696a36a8fd 100644
+--- a/src/backend/utils/adt/numeric.c
++++ b/src/backend/utils/adt/numeric.c
+@@ -518,6 +518,10 @@ static void numericvar_deserialize(StringInfo buf, NumericVar *var);
+ static Numeric duplicate_numeric(Numeric num);
+ static Numeric make_result(const NumericVar *var);
+ static Numeric make_result_safe(const NumericVar *var, Node *escontext);
++static pg_always_inline Numeric
++			numeric_build_result(const NumericDigit *digits, int ndigits,
++								 int weight, int sign, int dscale,
++								 Node *escontext);
+ 
+ static bool apply_typmod(NumericVar *var, int32 typmod, Node *escontext);
+ static bool apply_typmod_special(Numeric num, int32 typmod, Node *escontext);
+@@ -7618,11 +7622,7 @@ static Numeric
+ make_result_safe(const NumericVar *var, Node *escontext)
+ {
+ 	Numeric		result;
+-	NumericDigit *digits = var->digits;
+-	int			weight = var->weight;
+ 	int			sign = var->sign;
+-	int			n;
+-	Size		len;
+ 
+ 	if ((sign & NUMERIC_SIGN_MASK) == NUMERIC_SPECIAL)
+ 	{
+@@ -7646,7 +7646,39 @@ make_result_safe(const NumericVar *var, Node *escontext)
+ 		return result;
+ 	}
+ 
+-	n = var->ndigits;
++	result = numeric_build_result(var->digits, var->ndigits, var->weight,
++								  sign, var->dscale, escontext);
++
++	/* result is NULL if a soft error was reported */
++	if (result != NULL)
++	{
++		dump_numeric("make_result()", result);
++	}
++	return result;
++}
++
++/*
++ * numeric_build_result() -
++ *
++ *	Create the packed db numeric format in palloc()'d memory from the digits
++ *	and the other fields of a finite value.  This is the working part of
++ *	make_result_safe().  It takes the fields one by one and is forced inline,
++ *	so that the fast paths of the arithmetic functions, which have no
++ *	NumericVar at hand, can share it without paying for a function call.
++ *
++ *	The digits need not be normalized: leading and trailing zeroes are
++ *	stripped here.
++ */
++static pg_always_inline Numeric
++numeric_build_result(const NumericDigit *digits, int ndigits, int weight,
++					 int sign, int dscale, Node *escontext)
++{
++	Numeric		result;
++	NumericDigit *dst;
++	int			n = ndigits;
++	Size		len;
++
++	Assert(sign == NUMERIC_POS || sign == NUMERIC_NEG);
+ 
+ 	/* truncate leading zeroes */
+ 	while (n > 0 && *digits == 0)
+@@ -7667,7 +7699,7 @@ make_result_safe(const NumericVar *var, Node *escontext)
+ 	}
+ 
+ 	/* Build the result */
+-	if (NUMERIC_CAN_BE_SHORT(var->dscale, weight))
++	if (likely(dscale >= 0 && NUMERIC_CAN_BE_SHORT(dscale, weight)))
+ 	{
+ 		len = NUMERIC_HDRSZ_SHORT + n * sizeof(NumericDigit);
+ 		result = (Numeric) palloc(len);
+@@ -7675,32 +7707,48 @@ make_result_safe(const NumericVar *var, Node *escontext)
+ 		result->choice.n_short.n_header =
+ 			(sign == NUMERIC_NEG ? (NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK)
+ 			 : NUMERIC_SHORT)
+-			| (var->dscale << NUMERIC_SHORT_DSCALE_SHIFT)
++			| (dscale << NUMERIC_SHORT_DSCALE_SHIFT)
+ 			| (weight < 0 ? NUMERIC_SHORT_WEIGHT_SIGN_MASK : 0)
+ 			| (weight & NUMERIC_SHORT_WEIGHT_MASK);
++		dst = result->choice.n_short.n_data;
+ 	}
+ 	else
+ 	{
++		/*
++		 * Check for overflow of the int16 fields.  Only the long format needs
++		 * that; the short one is chosen just for values that fit it.
++		 */
++		if (unlikely(weight < PG_INT16_MIN || weight > PG_INT16_MAX ||
++					 dscale < 0 || dscale > NUMERIC_DSCALE_MAX))
++			ereturn(escontext, NULL,
++					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
++					 errmsg("value overflows numeric format")));
++
+ 		len = NUMERIC_HDRSZ + n * sizeof(NumericDigit);
+ 		result = (Numeric) palloc(len);
+ 		SET_VARSIZE(result, len);
+-		result->choice.n_long.n_sign_dscale =
+-			sign | (var->dscale & NUMERIC_DSCALE_MASK);
++		result->choice.n_long.n_sign_dscale = sign | dscale;
+ 		result->choice.n_long.n_weight = weight;
++		dst = result->choice.n_long.n_data;
+ 	}
+ 
+ 	Assert(NUMERIC_NDIGITS(result) == n);
+-	if (n > 0)
+-		memcpy(NUMERIC_DIGITS(result), digits, n * sizeof(NumericDigit));
++	Assert(NUMERIC_DIGITS(result) == dst);
++	Assert(NUMERIC_WEIGHT(result) == weight);
++	Assert(NUMERIC_DSCALE(result) == dscale);
+ 
+-	/* Check for overflow of int16 fields */
+-	if (NUMERIC_WEIGHT(result) != weight ||
+-		NUMERIC_DSCALE(result) != var->dscale)
+-		ereturn(escontext, NULL,
+-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+-				 errmsg("value overflows numeric format")));
++	/*
++	 * Most values have just a few digits, and for those a loop is cheaper
++	 * than a memcpy() of variable length.
++	 */
++	if (n <= 16)
++	{
++		for (int i = 0; i < n; i++)
++			dst[i] = digits[i];
++	}
++	else
++		memcpy(dst, digits, n * sizeof(NumericDigit));
+ 
+-	dump_numeric("make_result()", result);
+ 	return result;
+ }
+ 
+-- 
+2.56.1
+

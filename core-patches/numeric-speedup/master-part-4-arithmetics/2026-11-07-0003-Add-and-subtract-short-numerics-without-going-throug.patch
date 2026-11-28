@@ -1,0 +1,458 @@
+From af5babb8dafade37e369e77e53e2bc59ef3ff690 Mon Sep 17 00:00:00 2001
+From: Andrei Lepikhov <andrei.lepikhov@pgedge.com>
+Date: Thu, 26 Nov 2026 16:02:20 +0100
+Subject: [PATCH 3/3] Add and subtract short numerics without going through
+ add_var()
+
+numeric_mul_short() spared products of short operands the general machinery,
+but sums and differences still paid for it: both operands are copied out of
+the tuple and unpacked into NumericVars, add_var() or sub_var() works out
+signs, magnitudes and borrows digit by digit into an allocated buffer, and
+make_result() copies that once more.
+
+Add numeric_addsub_short(), used by numeric_add() and numeric_sub().  It
+takes the operands numeric_mul_short() takes -- inline, short format, at most
+five digits -- and handles them when, lined up at the decimal point, they
+together span at most four base-NBASE digits, which is 16 decimal digits.
+Counted in units of the lowest digit, each operand is then an integer below
+10^16, so the sum or difference is a single int64 operation, signs and borrows
+included.  The digits of the result go to numeric_build_result(), as those of
+the general path do, so the result is the same to the bit: exact, with the
+larger of the two display scales.
+
+Operands that lie too far apart are turned away on their headers alone,
+before any digit is fetched.  The function is forced inline into
+numeric_add() and numeric_sub(), so that a rejected operation does not pay
+for a call as well.
+
+On two million rows of numeric(12,2) and numeric(8,3), count(a + b) takes 44
+percent less time on Intel Emerald Rapids and 28 percent less on Arm
+Neoverse-V2 when built with gcc 14, and 21 and 18 percent less with clang 19.
+An operation the fast path rejects pays for the attempt: up to 6 percent when
+both operands are short but too far apart, nothing measurable when one of them
+is wide.
+
+The regression test shows value, display scale and size for the edge cases,
+and compares ten thousand random sums and differences with those of jsonpath,
+which goes through numeric_add_safe() and numeric_sub_safe().
+---
+ src/backend/utils/adt/numeric.c       | 169 ++++++++++++++++++++++++--
+ src/test/regress/expected/numeric.out | 103 ++++++++++++++++
+ src/test/regress/sql/numeric.sql      |  62 ++++++++++
+ 3 files changed, 327 insertions(+), 7 deletions(-)
+
+diff --git a/src/backend/utils/adt/numeric.c b/src/backend/utils/adt/numeric.c
+index 51f1987d947..86bf0f21349 100644
+--- a/src/backend/utils/adt/numeric.c
++++ b/src/backend/utils/adt/numeric.c
+@@ -522,6 +522,8 @@ static pg_always_inline Numeric
+ 			numeric_build_result(const NumericDigit *digits, int ndigits,
+ 								 int weight, int sign, int dscale,
+ 								 Node *escontext);
++static pg_always_inline Numeric
++			numeric_addsub_short(Datum X, Datum Y, bool subtract);
+ 
+ static bool apply_typmod(NumericVar *var, int32 typmod, Node *escontext);
+ static bool apply_typmod_special(Numeric num, int32 typmod, Node *escontext);
+@@ -2872,10 +2874,17 @@ hash_numeric_extended(PG_FUNCTION_ARGS)
+ Datum
+ numeric_add(PG_FUNCTION_ARGS)
+ {
+-	Numeric		num1 = PG_GETARG_NUMERIC(0);
+-	Numeric		num2 = PG_GETARG_NUMERIC(1);
++	Numeric		num1;
++	Numeric		num2;
+ 	Numeric		res;
+ 
++	res = numeric_addsub_short(PG_GETARG_DATUM(0), PG_GETARG_DATUM(1), false);
++	if (likely(res != NULL))
++		PG_RETURN_NUMERIC(res);
++
++	num1 = PG_GETARG_NUMERIC(0);
++	num2 = PG_GETARG_NUMERIC(1);
++
+ 	res = numeric_add_safe(num1, num2, NULL);
+ 
+ 	PG_RETURN_NUMERIC(res);
+@@ -2947,10 +2956,17 @@ numeric_add_safe(Numeric num1, Numeric num2, Node *escontext)
+ Datum
+ numeric_sub(PG_FUNCTION_ARGS)
+ {
+-	Numeric		num1 = PG_GETARG_NUMERIC(0);
+-	Numeric		num2 = PG_GETARG_NUMERIC(1);
++	Numeric		num1;
++	Numeric		num2;
+ 	Numeric		res;
+ 
++	res = numeric_addsub_short(PG_GETARG_DATUM(0), PG_GETARG_DATUM(1), true);
++	if (likely(res != NULL))
++		PG_RETURN_NUMERIC(res);
++
++	num1 = PG_GETARG_NUMERIC(0);
++	num2 = PG_GETARG_NUMERIC(1);
++
+ 	res = numeric_sub_safe(num1, num2, NULL);
+ 
+ 	PG_RETURN_NUMERIC(res);
+@@ -3106,14 +3122,13 @@ numeric_check_short_operand(Datum X, NumericShortOperand *op)
+ }
+ 
+ /*
+- * Decode the header fields and the digits of an operand that has passed
++ * Decode the header fields of an operand that has passed
+  * numeric_check_short_operand().
+  */
+ static inline void
+-numeric_unpack_short_operand(NumericShortOperand *op)
++numeric_unpack_short_header(NumericShortOperand *op)
+ {
+ 	uint32		header = op->header;
+-	const char *src = op->data + sizeof(uint16);
+ 
+ 	op->neg = (header & NUMERIC_SHORT_SIGN_MASK) != 0;
+ 	op->dscale = (header & NUMERIC_SHORT_DSCALE_MASK) >>
+@@ -3121,6 +3136,16 @@ numeric_unpack_short_operand(NumericShortOperand *op)
+ 	op->weight = ((header & NUMERIC_SHORT_WEIGHT_SIGN_MASK) ?
+ 				  ~NUMERIC_SHORT_WEIGHT_MASK : 0) |
+ 		(int) (header & NUMERIC_SHORT_WEIGHT_MASK);
++}
++
++/*
++ * Fetch the digits of an operand that has passed
++ * numeric_check_short_operand().
++ */
++static inline void
++numeric_unpack_short_digits(NumericShortOperand *op)
++{
++	const char *src = op->data + sizeof(uint16);
+ 
+ 	/*
+ 	 * Copy digit by digit rather than with one memcpy() of the whole array. A
+@@ -3132,6 +3157,14 @@ numeric_unpack_short_operand(NumericShortOperand *op)
+ 			   sizeof(NumericDigit));
+ }
+ 
++/* Both of the above */
++static inline void
++numeric_unpack_short_operand(NumericShortOperand *op)
++{
++	numeric_unpack_short_header(op);
++	numeric_unpack_short_digits(op);
++}
++
+ /*
+  * Return X * Y, or NULL if either operand does not qualify; see above.
+  */
+@@ -3185,6 +3218,128 @@ numeric_mul_short(Datum X, Datum Y)
+ 								res_dscale, NULL);
+ }
+ 
++/*
++ * Addition and subtraction of short operands.
++ *
++ * numeric_addsub_short() does for + and - what numeric_mul_short() does for
++ * *, and accepts the same operands.  The values a query adds up mostly
++ * overlap: an amount and a fee, a balance and a payment.  So this handles the
++ * case where the two operands, lined up at the decimal point, together span
++ * at most NUMERIC_ADD_SHORT_NDIGITS base-NBASE digits.  Counted in units of
++ * the lowest of those digits, each operand is then an integer below
++ * NBASE^NUMERIC_ADD_SHORT_NDIGITS, and the sum or difference of two such
++ * integers is computed in an int64.  That takes care of the signs, of the
++ * comparison of the magnitudes and of the borrows, all of which add_var() and
++ * sub_var() have to work out digit by digit.
++ *
++ * The result is exact and has the larger of the two display scales, which is
++ * what add_var() and sub_var() produce, and numeric_build_result() finishes
++ * it the way it does for them.  So this is the result of the general path,
++ * down to the choice of header format.
++ */
++#define NUMERIC_ADD_SHORT_NDIGITS	4
++
++/* the sum of two operands must fit an int64 */
++StaticAssertDecl((uint64) NBASE * NBASE * NBASE * NBASE <= PG_INT64_MAX / 2,
++				 "NUMERIC_ADD_SHORT_NDIGITS is too large for an int64 sum");
++
++/*
++ * Return the value of an operand in units of NBASE^lo, where lo is not above
++ * the weight of the operand's lowest digit.
++ */
++static inline int64
++numeric_short_operand_value(const NumericShortOperand *op, int lo)
++{
++	int64		val = 0;
++
++	for (int i = 0; i < op->ndigits; i++)
++		val = val * NBASE + op->digits[i];
++
++	/* a zero has no digits, and so no position to shift it from */
++	if (op->ndigits > 0)
++	{
++		for (int i = op->weight - op->ndigits + 1 - lo; i > 0; i--)
++			val *= NBASE;
++	}
++
++	return op->neg ? -val : val;
++}
++
++/*
++ * Return X + Y, or X - Y if 'subtract' is set, or NULL if the operands do not
++ * qualify; see above.
++ *
++ * This is forced inline into its two callers, so that an operation it turns
++ * away has not paid for a function call as well.
++ */
++static pg_always_inline Numeric
++numeric_addsub_short(Datum X, Datum Y, bool subtract)
++{
++	NumericShortOperand a;
++	NumericShortOperand b;
++	NumericDigit digits[NUMERIC_ADD_SHORT_NDIGITS + 1];
++	int			hi;
++	int			lo;
++	int			ndigits;
++	int64		sum;
++	uint64		u;
++
++	if (!numeric_check_short_operand(X, &a) ||
++		!numeric_check_short_operand(Y, &b))
++		return NULL;
++	numeric_unpack_short_header(&a);
++	numeric_unpack_short_header(&b);
++
++	/*
++	 * Find the weights of the highest and of the lowest digit of the two
++	 * operands.  A zero has no digits and takes no part in that; if both are
++	 * zero, this leaves no digits at all.  The headers are enough for this,
++	 * so operands too far apart are turned away before their digits are
++	 * fetched.
++	 */
++	if (a.ndigits == 0)
++	{
++		hi = b.weight;
++		lo = b.weight - b.ndigits + 1;
++	}
++	else if (b.ndigits == 0)
++	{
++		hi = a.weight;
++		lo = a.weight - a.ndigits + 1;
++	}
++	else
++	{
++		hi = Max(a.weight, b.weight);
++		lo = Min(a.weight - a.ndigits + 1, b.weight - b.ndigits + 1);
++	}
++
++	ndigits = hi - lo + 1;
++	if (ndigits > NUMERIC_ADD_SHORT_NDIGITS)
++		return NULL;
++
++	numeric_unpack_short_digits(&a);
++	numeric_unpack_short_digits(&b);
++
++	sum = numeric_short_operand_value(&a, lo);
++	if (subtract)
++		sum -= numeric_short_operand_value(&b, lo);
++	else
++		sum += numeric_short_operand_value(&b, lo);
++
++	/* split the magnitude into digits, with one more in front for a carry */
++	u = pg_abs_s64(sum);
++	for (int i = ndigits; i >= 0; i--)
++	{
++		digits[i] = (NumericDigit) (u % NBASE);
++		u /= NBASE;
++	}
++	Assert(u == 0);
++
++	return numeric_build_result(digits, ndigits + 1, hi + 1,
++								sum < 0 ? NUMERIC_NEG : NUMERIC_POS,
++								Max(a.dscale, b.dscale), NULL);
++}
++
+ /*
+  * numeric_mul() -
+  *
+diff --git a/src/test/regress/expected/numeric.out b/src/test/regress/expected/numeric.out
+index 0488e338d10..9fb87726aab 100644
+--- a/src/test/regress/expected/numeric.out
++++ b/src/test/regress/expected/numeric.out
+@@ -4013,3 +4013,106 @@ WHERE p::text <> g::text OR scale(p) <> scale(g);
+ (1 row)
+ 
+ DROP TABLE num_mul_short_oracle;
++--
++-- Addition and subtraction of short operands.
++--
++-- numeric_addsub_short() computes the sum or the difference in an int64 when
++-- both operands are short-format values that, lined up at the decimal point,
++-- span at most four digits.  As with multiplication, the result has to match
++-- the general path's exactly, so show its value, display scale and size.  The
++-- last rows span more than four digits, exceed the operand limit or are
++-- special, and take the general path, for comparison.
++--
++CREATE TABLE num_add_short (id int, a numeric, b numeric);
++INSERT INTO num_add_short VALUES
++  (1, 0, 0),
++  (2, '0.000', '-0.00'),          -- zero keeps the larger scale
++  (3, '1.50', '1.5'),             -- a zero difference is never negative
++  (4, '0', '-12.345'),            -- a zero operand has no position
++  (5, '9999.9999', '0.0001'),     -- carry through every digit
++  (6, '9999999999999999', '1'),   -- carry into a fifth digit
++  (7, '-9999999999999999', '9999999999999999'),
++  (8, '1', '0.9999'),             -- borrow
++  (9, '123456789012.3456', '123456789012.3455'),  -- leading digits cancel
++  (10, '10000', '0.0001'),        -- digits that do not overlap
++  (11, '1e-63', '-3e-63'),        -- scale 63, the short format's limit
++  (12, '9999e252', '9999e252'),   -- weight 64: sum needs the long header
++  (13, '1e16', '1'),              -- five digits apart: general path
++  (14, '1.5', '999999999999999999999'),  -- rejected on the second operand
++  (15, '999999999999999999999', '1.5'),  -- rejected on the first operand
++  (16, 'NaN', '2'),
++  (17, 'Infinity', '-Infinity');
++SELECT id, op,
++       CASE WHEN length(r::text) <= 40 THEN r::text
++            ELSE left(r::text, 8) || '..' || right(r::text, 8) END AS result,
++       length(r::text) AS len, scale(r), pg_column_size(r) AS size
++FROM (SELECT id, '+' AS op, a + b AS r FROM num_add_short
++      UNION ALL
++      SELECT id, '-', a - b FROM num_add_short) s
++ORDER BY id, op;
++ id | op |          result          | len | scale | size 
++----+----+--------------------------+-----+-------+------
++  1 | +  | 0                        |   1 |     0 |    6
++  1 | -  | 0                        |   1 |     0 |    6
++  2 | +  | 0.000                    |   5 |     3 |    6
++  2 | -  | 0.000                    |   5 |     3 |    6
++  3 | +  | 3.00                     |   4 |     2 |    8
++  3 | -  | 0.00                     |   4 |     2 |    6
++  4 | +  | -12.345                  |   7 |     3 |   10
++  4 | -  | 12.345                   |   6 |     3 |   10
++  5 | +  | 10000.0000               |  10 |     4 |    8
++  5 | -  | 9999.9998                |   9 |     4 |   10
++  6 | +  | 10000000000000000        |  17 |     0 |    8
++  6 | -  | 9999999999999998         |  16 |     0 |   14
++  7 | +  | 0                        |   1 |     0 |    6
++  7 | -  | -19999999999999998       |  18 |     0 |   16
++  8 | +  | 1.9999                   |   6 |     4 |   10
++  8 | -  | 0.0001                   |   6 |     4 |    8
++  9 | +  | 246913578024.6911        |  17 |     4 |   14
++  9 | -  | 0.0001                   |   6 |     4 |    8
++ 10 | +  | 10000.0001               |  10 |     4 |   12
++ 10 | -  | 9999.9999                |   9 |     4 |   10
++ 11 | +  | -0.00000..00000002       |  66 |    63 |    8
++ 11 | -  | 0.000000..00000004       |  65 |    63 |    8
++ 12 | +  | 19998000..00000000       | 257 |     0 |   12
++ 12 | -  | 0                        |   1 |     0 |    6
++ 13 | +  | 10000000000000001        |  17 |     0 |   16
++ 13 | -  | 9999999999999999         |  16 |     0 |   14
++ 14 | +  | 1000000000000000000000.5 |  24 |     1 |   20
++ 14 | -  | -999999999999999999997.5 |  24 |     1 |   20
++ 15 | +  | 1000000000000000000000.5 |  24 |     1 |   20
++ 15 | -  | 999999999999999999997.5  |  23 |     1 |   20
++ 16 | +  | NaN                      |   3 |       |    6
++ 16 | -  | NaN                      |   3 |       |    6
++ 17 | +  | NaN                      |   3 |       |    6
++ 17 | -  | Infinity                 |   8 |       |    6
++(34 rows)
++
++DROP TABLE num_add_short;
++-- Compare with the general path, which jsonpath reaches through
++-- numeric_add_safe() and numeric_sub_safe().  The operands have up to four
++-- digits and overlap to a varying degree, signs and scales mixed.
++CREATE TABLE num_add_short_oracle AS
++SELECT round((random() * 1e15)::int8 * 10::numeric ^ (-(random() * 20)::int)
++             * (CASE WHEN random() < 0.5 THEN -1 ELSE 1 END),
++             (random() * 16)::int) AS a,
++       round((random() * 1e15)::int8 * 10::numeric ^ (-(random() * 20)::int)
++             * (CASE WHEN random() < 0.5 THEN -1 ELSE 1 END),
++             (random() * 16)::int) AS b
++FROM generate_series(1, 10000);
++SELECT count(*) AS mismatches
++FROM num_add_short_oracle,
++     LATERAL (SELECT a + b AS s,
++                     jsonb_path_query_first(jsonb_build_array(a, b),
++                                            '$[0] + $[1]')::numeric AS gs,
++                     a - b AS d,
++                     jsonb_path_query_first(jsonb_build_array(a, b),
++                                            '$[0] - $[1]')::numeric AS gd) x
++WHERE s::text <> gs::text OR scale(s) <> scale(gs) OR
++      d::text <> gd::text OR scale(d) <> scale(gd);
++ mismatches 
++------------
++          0
++(1 row)
++
++DROP TABLE num_add_short_oracle;
+diff --git a/src/test/regress/sql/numeric.sql b/src/test/regress/sql/numeric.sql
+index 72725646f35..6b7a314b494 100644
+--- a/src/test/regress/sql/numeric.sql
++++ b/src/test/regress/sql/numeric.sql
+@@ -1655,3 +1655,65 @@ FROM num_mul_short_oracle,
+                                             '$[0] * $[1]')::numeric AS g) s
+ WHERE p::text <> g::text OR scale(p) <> scale(g);
+ DROP TABLE num_mul_short_oracle;
++
++--
++-- Addition and subtraction of short operands.
++--
++-- numeric_addsub_short() computes the sum or the difference in an int64 when
++-- both operands are short-format values that, lined up at the decimal point,
++-- span at most four digits.  As with multiplication, the result has to match
++-- the general path's exactly, so show its value, display scale and size.  The
++-- last rows span more than four digits, exceed the operand limit or are
++-- special, and take the general path, for comparison.
++--
++CREATE TABLE num_add_short (id int, a numeric, b numeric);
++INSERT INTO num_add_short VALUES
++  (1, 0, 0),
++  (2, '0.000', '-0.00'),          -- zero keeps the larger scale
++  (3, '1.50', '1.5'),             -- a zero difference is never negative
++  (4, '0', '-12.345'),            -- a zero operand has no position
++  (5, '9999.9999', '0.0001'),     -- carry through every digit
++  (6, '9999999999999999', '1'),   -- carry into a fifth digit
++  (7, '-9999999999999999', '9999999999999999'),
++  (8, '1', '0.9999'),             -- borrow
++  (9, '123456789012.3456', '123456789012.3455'),  -- leading digits cancel
++  (10, '10000', '0.0001'),        -- digits that do not overlap
++  (11, '1e-63', '-3e-63'),        -- scale 63, the short format's limit
++  (12, '9999e252', '9999e252'),   -- weight 64: sum needs the long header
++  (13, '1e16', '1'),              -- five digits apart: general path
++  (14, '1.5', '999999999999999999999'),  -- rejected on the second operand
++  (15, '999999999999999999999', '1.5'),  -- rejected on the first operand
++  (16, 'NaN', '2'),
++  (17, 'Infinity', '-Infinity');
++SELECT id, op,
++       CASE WHEN length(r::text) <= 40 THEN r::text
++            ELSE left(r::text, 8) || '..' || right(r::text, 8) END AS result,
++       length(r::text) AS len, scale(r), pg_column_size(r) AS size
++FROM (SELECT id, '+' AS op, a + b AS r FROM num_add_short
++      UNION ALL
++      SELECT id, '-', a - b FROM num_add_short) s
++ORDER BY id, op;
++DROP TABLE num_add_short;
++
++-- Compare with the general path, which jsonpath reaches through
++-- numeric_add_safe() and numeric_sub_safe().  The operands have up to four
++-- digits and overlap to a varying degree, signs and scales mixed.
++CREATE TABLE num_add_short_oracle AS
++SELECT round((random() * 1e15)::int8 * 10::numeric ^ (-(random() * 20)::int)
++             * (CASE WHEN random() < 0.5 THEN -1 ELSE 1 END),
++             (random() * 16)::int) AS a,
++       round((random() * 1e15)::int8 * 10::numeric ^ (-(random() * 20)::int)
++             * (CASE WHEN random() < 0.5 THEN -1 ELSE 1 END),
++             (random() * 16)::int) AS b
++FROM generate_series(1, 10000);
++SELECT count(*) AS mismatches
++FROM num_add_short_oracle,
++     LATERAL (SELECT a + b AS s,
++                     jsonb_path_query_first(jsonb_build_array(a, b),
++                                            '$[0] + $[1]')::numeric AS gs,
++                     a - b AS d,
++                     jsonb_path_query_first(jsonb_build_array(a, b),
++                                            '$[0] - $[1]')::numeric AS gd) x
++WHERE s::text <> gs::text OR scale(s) <> scale(gs) OR
++      d::text <> gd::text OR scale(d) <> scale(gd);
++DROP TABLE num_add_short_oracle;
+-- 
+2.56.1
+
