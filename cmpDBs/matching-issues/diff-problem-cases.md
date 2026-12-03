@@ -75,6 +75,7 @@ Each case is one situation where a comparison of two tables can give a wrong ans
 | **T18** the sequence of the target stays behind after a repair | `typ.t18_serial` | rows 6-10 only on n1; after repair of n2 its sequence is still at 5: INSERT INTO typ.t18_serial (v) VALUES ('x') fails with 23505 | 5 / 0 / 0 |  |  |
 | **T19** the type modifier is a dimension | `typ.t19_vector` | row 1 changed, row 2 only on n1; repair n1 -> n2 fails for both (expected 4 dimensions, not 3) | 1 / 0 / 1 |  | type of v differs: vector(3) / vector(4) |
 |  | `typ.t19_bit` | row 1 changed, row 2 only on n1; repair n1 -> n2 fails (bit string length 8 does not match type bit(16)) | 1 / 0 / 1 |  | type of b differs: bit(8) / bit(16) |
+| **T20** a stored generated column is the primary key | `typ.t20_generated_key` | row b = 20 changed, row b = 30 only on n1; a repair INSERT must not write b | 1 / 0 / 1 |  |  |
 
 ## E. Equal by the operator, different text
 
@@ -156,6 +157,7 @@ Each case is one situation where a comparison of two tables can give a wrong ans
 | **K6** differences at keys that are likely to be block bounds | `key.k06_boundary` | 60 changed rows at ids 1, 999, 1000, 1001, ..., 19999, 20000; each is reported once | 0 / 0 / 60 |  |  |
 | **K7** text keys that look like numbers | `key.k07_mixed_text_key` | 5 keys changed (10, 1a, 007, -1, 7), 4 keys only on n1 (1.5, 1e3, " 1", 1.50); a plan range 1..2 must not take 1.5 | 4 / 0 / 5 |  |  |
 | **K8** identifiers that need quotes | `key."K08 Mixed Case"` | row 1 changed in every column, row 2 only on n1 | 1 / 0 / 1 |  |  |
+|  | `key."k08.dot"` | row 1 changed, row 2 only on n1; the table name has a dot, so the name cannot be split at the first dot | 1 / 0 / 1 |  |  |
 | **K9** columns named like the aliases that a row read uses | `key.k09_alias_names` | row 1 changed in every column, row 2 only on n1; no name collision in the queries | 1 / 0 / 1 |  |  |
 | **K10** keys of types that a client driver does not know | `eqv.e03_citext_key` | key of an extension type | 1 / 1 / 0 | 0 / 0 / 0 |  |
 |  | `key.k10_ltree_key` | 1 key changed, 1 key only on n1 | 1 / 0 / 1 |  |  |
@@ -186,6 +188,10 @@ Each case is one situation where a comparison of two tables can give a wrong ans
 |  | `key.k20_one_row_diff` | 1 changed row | 0 / 0 / 1 |  |  |
 | **K21** the collation of a text key is not the default collation of the database; it is the same on both nodes | `key.k21_key_numeric_collation` | 11 changed rows, key 5001 only on n1, key 05 only on n2; the key sorts by numbers (2 < 10), the default collation of the database sorts 10 < 2; a plan range 2..10 by the key takes 3 and not 100 | 1 / 1 / 11 |  |  |
 |  | `key.k21_key_c_collation` | 10 changed rows, key zz only on n1, key AA only on n2; the key sorts as C (B < _x < a < f < é), not as the default collation of the database | 1 / 1 / 10 |  |  |
+|  | `key.k21_key_comp_c_collation` | 7 changed rows (_x 0, B 0, b 0 and n = 26, 27, 2611, 5000), key (zz, 0) only on n1, key (AA, 0) only on n2; the first key column sorts as C | 1 / 1 / 7 |  |  |
+| **K22** a primary key with INCLUDE columns; an included column is not a part of the key | `key.k22_pk_include` | rows 1, 2 changed (row 2 only in the included column v), row 3 only on n1; the key is (id), not (id, v) | 1 / 0 / 2 |  |  |
+| **K23** a temporal primary key (WITHOUT OVERLAPS); its index is GiST, not B-tree | `key.k23_temporal_pk` | key (1, 2021) changed, key (3, 2020) only on n1, key (1, 2022) only on n2 | 1 / 1 / 1 |  |  |
+| **K24** a key of the type name; the type has the collation "C", whatever the default collation of the database is | `key.k24_name_key` | 3 changed rows (_x, B, b), key zz only on n1, key AA only on n2; the key sorts as C | 1 / 1 / 3 |  |  |
 
 ## D. Other data types
 
@@ -292,6 +298,7 @@ Each case is one situation where a comparison of two tables can give a wrong ans
 | **V5** values swapped between two keys | `rep.r09_unique_swap` | values swapped between keys must be found | 0 / 0 / 5 |  |  |
 |  | `ver.v05_swap` | rows 1, 2 changed: the same set of values under other keys | 0 / 0 / 2 |  |  |
 | **V6** changes that gave the same text under a row encoding that joined the columns and the rows with a separator | `ver.v06_text_collisions` | rows 1, 2, 3 changed, row 4 only on n1. A true pair of rows with the same 8-byte hash is not in the set: to find one takes about 2^32 hash computations | 1 / 0 / 3 |  |  |
+| **V7** one stored value cannot be read on one node: the label of its enum is gone from the catalog. A dump of node 2 fails on this table | `ver.v07_lost_label` | on n2 the value s of row 2500 cannot be read (invalid internal value for enum), so the block with it fails there. The verdict must be an error with an exit code that is not zero, never "match"; row 4000 is a real difference in another block | n/a |  | read error on n2: invalid internal value for enum: N |
 
 ## P. Dump, restore, pg_upgrade
 
@@ -326,6 +333,31 @@ Expect: the stored values are bit-equal. With extra_float_digits = 3 the old
         server prints 17 digits (0.10000000000000001), the new one prints
         the shortest exact form (0.1): the rows differ by text. Only
         relevant if such old servers are supported.
+```
+
+## `t21_type_change`
+
+```
+Case T21: the text of stored values changes on one node, with no change of
+a row and no change of the table definition: only the column types change.
+Stand: any two databases. For a tool that keeps its own state about a table
+       (ACE: mtree), the stand of V3. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of both tables (ACE: mtree init, mtree build for
+          sp.t21_enum_label and sp.t21_comp_attr, mtree table-diff);
+       2. t21_type_change_step on each node (it changes node 2 only), then
+          the second comparison (ACE: mtree update and mtree table-diff).
+Expect after step 1: match for both tables.
+Expect after step 2: sp.t21_enum_label: rows 2, 4, 6 changed by text
+        (high / peak); sp.t21_comp_attr: rows 1, 2, 3 changed by text
+        ((1,a) / (1,a,)). A tool that keeps the hashes of step 1 and
+        reports a match is wrong.
+```
+
+## `t21_type_change_step`
+
+```
+Case T21, step 2: see t21_type_change. Run after the first comparison.
 ```
 
 ## `x04_versions`

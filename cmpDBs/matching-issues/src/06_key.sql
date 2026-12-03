@@ -109,6 +109,14 @@ INSERT INTO key."K08 Mixed Case" VALUES (1, 's1', 'c1', 'k1', 'q1', 'u1'), (2, '
 INSERT INTO key."K08 Mixed Case" VALUES (1, 's2', 'c2', 'k2', 'q2', 'u2');
 \endif
 CALL ref_meta.reg('K8', 'key."K08 Mixed Case"', 'row 1 changed in every column, row 2 only on n1');
+CREATE TABLE key."k08.dot" (id int PRIMARY KEY, v text);
+INSERT INTO key."k08.dot" VALUES (0, 'same');
+\if :n1
+INSERT INTO key."k08.dot" VALUES (1, 'n1'), (2, 'only n1');
+\else
+INSERT INTO key."k08.dot" VALUES (1, 'n2');
+\endif
+CALL ref_meta.reg('K8', 'key."k08.dot"', 'row 1 changed, row 2 only on n1; the table name has a dot, so the name cannot be split at the first dot');
 
 -- K9: columns named like the aliases that a row read uses.
 CREATE TABLE key.k09_alias_names (id int PRIMARY KEY, _ace_k text, _ace_pos int, _ace_row_hash text, _ace_t text, _ace_keys text, _ace_row text, commit_ts text, node_origin text, pos int, ord int, k text, c text);
@@ -255,6 +263,20 @@ UPDATE key.k21_key_c_collation SET v = 'changed'
 CALL ref_meta.reg('K21', 'key.k21_key_numeric_collation', '11 changed rows, key 5001 only on n1, key 05 only on n2; the key sorts by numbers (2 < 10), the default collation of the database sorts 10 < 2; a plan range 2..10 by the key takes 3 and not 100');
 CALL ref_meta.reg('K21', 'key.k21_key_c_collation', '10 changed rows, key zz only on n1, key AA only on n2; the key sorts as C (B < _x < a < f < é), not as the default collation of the database');
 
+-- The same rule for a key of two columns: a "C" text column, then an integer.
+CREATE TABLE key.k21_key_comp_c_collation (k text COLLATE "C", n int, v text, PRIMARY KEY (k, n));
+INSERT INTO key.k21_key_comp_c_collation
+	SELECT CASE WHEN i % 2 = 0 THEN chr(65 + i % 26) ELSE chr(97 + i % 26) END, i, 'v' || i
+	FROM generate_series(1, 5000) i;
+INSERT INTO key.k21_key_comp_c_collation VALUES ('_x', 0, 'x'), ('B', 0, 'x'), ('b', 0, 'x');
+\if :n1
+INSERT INTO key.k21_key_comp_c_collation VALUES ('zz', 0, 'only n1');
+\else
+INSERT INTO key.k21_key_comp_c_collation VALUES ('AA', 0, 'only n2');
+UPDATE key.k21_key_comp_c_collation SET v = 'changed' WHERE n = 0 OR n IN (26, 27, 2611, 5000);
+\endif
+CALL ref_meta.reg('K21', 'key.k21_key_comp_c_collation', '7 changed rows (_x 0, B 0, b 0 and n = 26, 27, 2611, 5000), key (zz, 0) only on n1, key (AA, 0) only on n2; the first key column sorts as C');
+
 -- K19: skewed keys.
 CREATE TABLE key.k19_skewed (tenant int, id bigint, v text, PRIMARY KEY (tenant, id));
 INSERT INTO key.k19_skewed SELECT 1, i, 'v' || i FROM generate_series(1, 5000) i;
@@ -285,3 +307,40 @@ CALL ref_meta.reg('K5', 'key.k20_empty_n1', 'the table is empty on the first nod
 CALL ref_meta.reg('K20', 'key.k20_empty_n2', '3 rows only on n1; n2 is empty');
 CALL ref_meta.reg('K20', 'key.k20_one_row', 'match: one row');
 CALL ref_meta.reg('K20', 'key.k20_one_row_diff', '1 changed row');
+
+-- K22: a primary key with INCLUDE columns; an included column is not a part
+-- of the key.
+CREATE TABLE key.k22_pk_include (id int, v text, w text, PRIMARY KEY (id) INCLUDE (v));
+INSERT INTO key.k22_pk_include VALUES (0, 'a', 'x');
+\if :n1
+INSERT INTO key.k22_pk_include VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'c', 'z');
+\else
+INSERT INTO key.k22_pk_include VALUES (1, 'a', 'X'), (2, 'B', 'y');
+\endif
+CALL ref_meta.reg('K22', 'key.k22_pk_include', 'rows 1, 2 changed (row 2 only in the included column v), row 3 only on n1; the key is (id), not (id, v)');
+
+-- K23: a temporal primary key (WITHOUT OVERLAPS); its index is GiST, not
+-- B-tree.
+CREATE TABLE key.k23_temporal_pk (id int, valid daterange, v text, PRIMARY KEY (id, valid WITHOUT OVERLAPS));
+INSERT INTO key.k23_temporal_pk VALUES (1, '[2020-01-01,2021-01-01)', 'a'), (2, '[2020-01-01,2030-01-01)', 'c');
+\if :n1
+INSERT INTO key.k23_temporal_pk VALUES (1, '[2021-01-01,2022-01-01)', 'b'), (3, '[2020-01-01,2021-01-01)', 'only n1');
+\else
+INSERT INTO key.k23_temporal_pk VALUES (1, '[2021-01-01,2022-01-01)', 'B'), (1, '[2022-01-01,2023-01-01)', 'only n2');
+\endif
+CALL ref_meta.reg('K23', 'key.k23_temporal_pk', 'key (1, 2021) changed, key (3, 2020) only on n1, key (1, 2022) only on n2');
+
+-- K24: a key of the type name; the type has the collation "C", whatever the
+-- default collation of the database is.
+CREATE TABLE key.k24_name_key (id name PRIMARY KEY, v int);
+INSERT INTO key.k24_name_key
+	SELECT CASE WHEN i % 2 = 0 THEN chr(65 + i % 26) ELSE chr(97 + i % 26) END || lpad(i::text, 5, '0'), 1
+	FROM generate_series(1, 3000) i;
+INSERT INTO key.k24_name_key VALUES ('_x', 1), ('B', 1), ('b', 1);
+\if :n1
+INSERT INTO key.k24_name_key VALUES ('zz', 1);
+\else
+INSERT INTO key.k24_name_key VALUES ('AA', 1);
+UPDATE key.k24_name_key SET v = 2 WHERE id IN ('_x', 'B', 'b');
+\endif
+CALL ref_meta.reg('K24', 'key.k24_name_key', '3 changed rows (_x, B, b), key zz only on n1, key AA only on n2; the key sorts as C');

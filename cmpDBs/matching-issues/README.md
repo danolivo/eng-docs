@@ -85,7 +85,7 @@ Rules:
 ./expected.py n1 n2 --check expected.csv
 ```
 
-The helper computes the numbers of both rules from the two databases and compares them with the file. It needs both databases in one instance and takes the connection from the usual `PG*` variables. The last line must be `199 tables, 0 differ from expected.csv`.
+The helper computes the numbers of both rules from the two databases and compares them with the file. It needs both databases in one instance and takes the connection from the usual `PG*` variables. The last line must be `206 tables, 0 differ from expected.csv`.
 
 ### 3. List the tables and their keys
 
@@ -97,7 +97,8 @@ SELECT r.tbl, c.relkind,
           FROM pg_index i
           CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-         WHERE i.indrelid = c.oid AND i.indisprimary) AS key_columns
+         WHERE i.indrelid = c.oid AND i.indisprimary
+           AND k.ord <= i.indnkeyatts) AS key_columns
   FROM (SELECT DISTINCT tbl FROM ref_meta.cases) r
   LEFT JOIN pg_class c ON c.oid = to_regclass(r.tbl)
  ORDER BY 1;
@@ -186,7 +187,7 @@ The roles can be dropped only when no database of the instance holds the set any
 
 ## Special stands
 
-21 cases cannot be shown by static data in two databases of one server. They need other server versions, a server setting, an extension, a lot of data, or steps between the scripts. Their scripts and rules are in `special/`. Their expected results are in the head of each script and in the second part of the catalog.
+22 cases cannot be shown by static data in two databases of one server. They need other server versions, a server setting, an extension, a lot of data, or steps between the scripts. Their scripts and rules are in `special/`. Their expected results are in the head of each script and in the second part of the catalog.
 
 ## Changing the cases
 

@@ -352,6 +352,12 @@ INSERT INTO typ.t19_bit VALUES (1, B'1010000000000000');
 CALL ref_meta.reg('T19', 'typ.t19_vector', 'row 1 changed, row 2 only on n1; repair n1 -> n2 fails for both (expected 4 dimensions, not 3)');
 CALL ref_meta.reg('T19', 'typ.t19_bit', 'row 1 changed, row 2 only on n1; repair n1 -> n2 fails (bit string length 8 does not match type bit(16))');
 
+-- T20: a stored generated column is the primary key.
+CREATE TABLE typ.t20_generated_key (a int, b int GENERATED ALWAYS AS (a * 10) STORED, v text, PRIMARY KEY (b));
+INSERT INTO typ.t20_generated_key (a, v) VALUES (1, 'x'), (2, 'y');
+UPDATE typ.t20_generated_key SET v = 'Y' WHERE a = 2;
+CALL ref_meta.reg('T20', 'typ.t20_generated_key', 'row b = 20 changed, row b = 30 only on n1; a repair INSERT must not write b');
+
 -- ======================================================================
 -- 03_eqv.sql
 -- ======================================================================
@@ -703,6 +709,10 @@ CREATE TABLE key."K08 Mixed Case" ("Id" int PRIMARY KEY, "Select" text, "col wit
 INSERT INTO key."K08 Mixed Case" VALUES (0, 's', 'c', 'k', 'q', 'u');
 INSERT INTO key."K08 Mixed Case" VALUES (1, 's2', 'c2', 'k2', 'q2', 'u2');
 CALL ref_meta.reg('K8', 'key."K08 Mixed Case"', 'row 1 changed in every column, row 2 only on n1');
+CREATE TABLE key."k08.dot" (id int PRIMARY KEY, v text);
+INSERT INTO key."k08.dot" VALUES (0, 'same');
+INSERT INTO key."k08.dot" VALUES (1, 'n2');
+CALL ref_meta.reg('K8', 'key."k08.dot"', 'row 1 changed, row 2 only on n1; the table name has a dot, so the name cannot be split at the first dot');
 
 -- K9: columns named like the aliases that a row read uses.
 CREATE TABLE key.k09_alias_names (id int PRIMARY KEY, _ace_k text, _ace_pos int, _ace_row_hash text, _ace_t text, _ace_keys text, _ace_row text, commit_ts text, node_origin text, pos int, ord int, k text, c text);
@@ -808,6 +818,16 @@ UPDATE key.k21_key_c_collation SET v = 'changed'
 CALL ref_meta.reg('K21', 'key.k21_key_numeric_collation', '11 changed rows, key 5001 only on n1, key 05 only on n2; the key sorts by numbers (2 < 10), the default collation of the database sorts 10 < 2; a plan range 2..10 by the key takes 3 and not 100');
 CALL ref_meta.reg('K21', 'key.k21_key_c_collation', '10 changed rows, key zz only on n1, key AA only on n2; the key sorts as C (B < _x < a < f < é), not as the default collation of the database');
 
+-- The same rule for a key of two columns: a "C" text column, then an integer.
+CREATE TABLE key.k21_key_comp_c_collation (k text COLLATE "C", n int, v text, PRIMARY KEY (k, n));
+INSERT INTO key.k21_key_comp_c_collation
+	SELECT CASE WHEN i % 2 = 0 THEN chr(65 + i % 26) ELSE chr(97 + i % 26) END, i, 'v' || i
+	FROM generate_series(1, 5000) i;
+INSERT INTO key.k21_key_comp_c_collation VALUES ('_x', 0, 'x'), ('B', 0, 'x'), ('b', 0, 'x');
+INSERT INTO key.k21_key_comp_c_collation VALUES ('AA', 0, 'only n2');
+UPDATE key.k21_key_comp_c_collation SET v = 'changed' WHERE n = 0 OR n IN (26, 27, 2611, 5000);
+CALL ref_meta.reg('K21', 'key.k21_key_comp_c_collation', '7 changed rows (_x 0, B 0, b 0 and n = 26, 27, 2611, 5000), key (zz, 0) only on n1, key (AA, 0) only on n2; the first key column sorts as C');
+
 -- K19: skewed keys.
 CREATE TABLE key.k19_skewed (tenant int, id bigint, v text, PRIMARY KEY (tenant, id));
 INSERT INTO key.k19_skewed SELECT 1, i, 'v' || i FROM generate_series(1, 5000) i;
@@ -831,6 +851,31 @@ CALL ref_meta.reg('K5', 'key.k20_empty_n1', 'the table is empty on the first nod
 CALL ref_meta.reg('K20', 'key.k20_empty_n2', '3 rows only on n1; n2 is empty');
 CALL ref_meta.reg('K20', 'key.k20_one_row', 'match: one row');
 CALL ref_meta.reg('K20', 'key.k20_one_row_diff', '1 changed row');
+
+-- K22: a primary key with INCLUDE columns; an included column is not a part
+-- of the key.
+CREATE TABLE key.k22_pk_include (id int, v text, w text, PRIMARY KEY (id) INCLUDE (v));
+INSERT INTO key.k22_pk_include VALUES (0, 'a', 'x');
+INSERT INTO key.k22_pk_include VALUES (1, 'a', 'X'), (2, 'B', 'y');
+CALL ref_meta.reg('K22', 'key.k22_pk_include', 'rows 1, 2 changed (row 2 only in the included column v), row 3 only on n1; the key is (id), not (id, v)');
+
+-- K23: a temporal primary key (WITHOUT OVERLAPS); its index is GiST, not
+-- B-tree.
+CREATE TABLE key.k23_temporal_pk (id int, valid daterange, v text, PRIMARY KEY (id, valid WITHOUT OVERLAPS));
+INSERT INTO key.k23_temporal_pk VALUES (1, '[2020-01-01,2021-01-01)', 'a'), (2, '[2020-01-01,2030-01-01)', 'c');
+INSERT INTO key.k23_temporal_pk VALUES (1, '[2021-01-01,2022-01-01)', 'B'), (1, '[2022-01-01,2023-01-01)', 'only n2');
+CALL ref_meta.reg('K23', 'key.k23_temporal_pk', 'key (1, 2021) changed, key (3, 2020) only on n1, key (1, 2022) only on n2');
+
+-- K24: a key of the type name; the type has the collation "C", whatever the
+-- default collation of the database is.
+CREATE TABLE key.k24_name_key (id name PRIMARY KEY, v int);
+INSERT INTO key.k24_name_key
+	SELECT CASE WHEN i % 2 = 0 THEN chr(65 + i % 26) ELSE chr(97 + i % 26) END || lpad(i::text, 5, '0'), 1
+	FROM generate_series(1, 3000) i;
+INSERT INTO key.k24_name_key VALUES ('_x', 1), ('B', 1), ('b', 1);
+INSERT INTO key.k24_name_key VALUES ('AA', 1);
+UPDATE key.k24_name_key SET v = 2 WHERE id IN ('_x', 'B', 'b');
+CALL ref_meta.reg('K24', 'key.k24_name_key', '3 changed rows (_x, B, b), key zz only on n1, key AA only on n2; the key sorts as C');
 
 -- ======================================================================
 -- 07_dty.sql
@@ -1265,6 +1310,16 @@ INSERT INTO ver.v01_block_error (id, d) SELECT i, 1 FROM generate_series(1, 5000
 UPDATE ver.v01_block_error SET d = 0 WHERE id = 2500;
 UPDATE ver.v01_block_error SET d = 2 WHERE id = 4000;
 CALL ref_meta.reg('V1', 'ver.v01_block_error', 'on n2 the row 2500 cannot be read (division by zero in a virtual column), so the block with it fails there. The verdict must be an error with an exit code that is not zero, never "match"; row 4000 is a real difference in another block');
+
+-- V7: one stored value cannot be read on one node: the label of its enum is
+-- gone from the catalog. A dump of node 2 fails on this table.
+CREATE TYPE ver.v07_state AS ENUM ('ok', 'lost');
+CREATE TABLE ver.v07_lost_label (id int PRIMARY KEY, d int, s ver.v07_state);
+INSERT INTO ver.v07_lost_label SELECT i, 1, 'ok' FROM generate_series(1, 5000) i;
+UPDATE ver.v07_lost_label SET s = 'lost' WHERE id = 2500;
+UPDATE ver.v07_lost_label SET d = 2 WHERE id = 4000;
+DELETE FROM pg_enum WHERE enumtypid = 'ver.v07_state'::regtype AND enumlabel = 'lost';
+CALL ref_meta.reg('V7', 'ver.v07_lost_label', 'on n2 the value s of row 2500 cannot be read (invalid internal value for enum), so the block with it fails there. The verdict must be an error with an exit code that is not zero, never "match"; row 4000 is a real difference in another block');
 
 -- V6: changes that gave the same text under a row encoding that joined the
 -- columns and the rows with a separator.

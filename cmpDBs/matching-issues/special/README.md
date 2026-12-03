@@ -37,7 +37,7 @@ Prepare the stand of a group once, then run the pairs of the group.
 | Two collation versions | Two OS releases with different glibc or ICU versions, or two clusters made by `initdb` with different locale options. | P13 (`p13_collation`) |
 | Upgrade | An old cluster and a new cluster of a newer major version, and `pg_upgrade`. | P1, P2, P3 (`p01_upgrade`), P8 (`p08_reg_types`) |
 | Dump and restore | Node 2 does not exist before the test: it is made from a dump of node 1. | P18 (`p18_travel`) |
-| Tool state between two steps | A tool that keeps its own state about a table (in ACE: a Merkle tree). For ACE each node must be in its own instance: `mtree` uses a replication slot with a fixed name, and such a name is unique in an instance, not in a database. | V3 (`v03_update_conflict`, `v03_update_conflict_step`), V2, P18 |
+| Tool state between two steps | A tool that keeps its own state about a table (in ACE: a Merkle tree). For ACE each node must be in its own instance: `mtree` uses a replication slot with a fixed name, and such a name is unique in an instance, not in a database. | V3 (`v03_update_conflict`, `v03_update_conflict_step`), T21 (`t21_type_change`, `t21_type_change_step`), V2, P18 |
 
 Notes for single cases:
 
@@ -53,8 +53,9 @@ Notes for single cases:
 | P2, P3 | No script of their own: they are the main set on plain servers. P2 is any instance with `track_commit_timestamp = off` (the default). P3 is a comparison of every table of the database, where tables without a key, foreign tables and views must be listed as not compared. ACE compares a whole schema (`schema-diff`) only when the database has the same name on every node, so its nodes must be in different instances. |
 | P8 | Only node 1 matters: `pg_upgrade --check` must refuse one of its tables. |
 | V3 | Run the step pair in a way that is not replicated between the nodes. |
+| T21 | The step changes only the catalog of node 2 (`ALTER TYPE`). A tool without its own state needs no stand of its own for this case. |
 
-Two cases of this kind have their tables in the main set: V1 (`ver.v01_block_error`, one row of node 2 cannot be read) and V6 (`ver.v06_text_collisions`).
+Three cases of this kind have their tables in the main set: V1 (`ver.v01_block_error`, one row of node 2 cannot be read), V6 (`ver.v06_text_collisions`) and V7 (`ver.v07_lost_label`, one stored value of node 2 cannot be read).
 
 ## Order of a test
 
@@ -82,6 +83,7 @@ Every pair was run in full on PostgreSQL 18.6 and 18.7 with `track_commit_timest
   - X4: with the same ICU locale on both servers only row 21 of `sp.x04_version_canary` differs; `sp.x04_new_values` has 2 rows only on the newer server.
   - P17: the versions of citext (1.6 / 1.8) and ltree (1.2 / 1.3) differ; the values of `sp.p17_ext_values` are equal.
   - N16: with `extra_float_digits = 3` 7 of 10 rows differ by text.
+  - T21: after the step, node 2 shows `peak` in rows 2, 4, 6 and `(1,a,)`, `(2,b,)`, `(3,,)`; node 1 is unchanged.
   - P13: with the glibc locale `en_US.UTF-8` 10 of 42 strings have another position in the sort order, and `sp.p13_text_key` holds the same rows. With the ICU locale `en-US` no string of this sample has another position.
 - R6: on PostgreSQL 18 a frozen row still shows its commit time. A NULL commit time of a frozen row was not reproduced.
 

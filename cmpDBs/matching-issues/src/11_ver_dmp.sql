@@ -9,6 +9,18 @@ UPDATE ver.v01_block_error SET d = 2 WHERE id = 4000;
 \endif
 CALL ref_meta.reg('V1', 'ver.v01_block_error', 'on n2 the row 2500 cannot be read (division by zero in a virtual column), so the block with it fails there. The verdict must be an error with an exit code that is not zero, never "match"; row 4000 is a real difference in another block');
 
+-- V7: one stored value cannot be read on one node: the label of its enum is
+-- gone from the catalog. A dump of node 2 fails on this table.
+CREATE TYPE ver.v07_state AS ENUM ('ok', 'lost');
+CREATE TABLE ver.v07_lost_label (id int PRIMARY KEY, d int, s ver.v07_state);
+INSERT INTO ver.v07_lost_label SELECT i, 1, 'ok' FROM generate_series(1, 5000) i;
+\if :n2
+UPDATE ver.v07_lost_label SET s = 'lost' WHERE id = 2500;
+UPDATE ver.v07_lost_label SET d = 2 WHERE id = 4000;
+DELETE FROM pg_enum WHERE enumtypid = 'ver.v07_state'::regtype AND enumlabel = 'lost';
+\endif
+CALL ref_meta.reg('V7', 'ver.v07_lost_label', 'on n2 the value s of row 2500 cannot be read (invalid internal value for enum), so the block with it fails there. The verdict must be an error with an exit code that is not zero, never "match"; row 4000 is a real difference in another block');
+
 -- V6: changes that gave the same text under a row encoding that joined the
 -- columns and the rows with a separator.
 CREATE TABLE ver.v06_text_collisions (id int PRIMARY KEY, a text, b text);

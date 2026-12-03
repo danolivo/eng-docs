@@ -24,6 +24,7 @@ cannot be computed; the column "notes" says why.
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -75,7 +76,7 @@ SELECT json_build_object('tbl', r.tbl, 'kind', c.relkind,
   'key', (SELECT json_agg(a.attname ORDER BY k.ord)
             FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-           WHERE i.indrelid = c.oid AND i.indisprimary))
+           WHERE i.indrelid = c.oid AND i.indisprimary AND k.ord <= i.indnkeyatts))
   FROM (SELECT DISTINCT tbl FROM ref_meta.cases WHERE tbl NOT LIKE 'pg\_catalog.%') r
   LEFT JOIN pg_class c ON c.oid = to_regclass(r.tbl);
 """)
@@ -186,6 +187,8 @@ def compute(db1, db2):
         r1, e1 = read_rows(db1, tbl, key + others)
         r2, e2 = read_rows(db2, tbl, key + others)
         if e1 or e2:
+            # An OID in the message differs between two loads: hide it.
+            e1, e2 = (re.sub(r'\b\d{4,}\b', 'N', e) for e in (e1, e2))
             notes += ['read error on n1: ' + e1] * bool(e1) + ['read error on n2: ' + e2] * bool(e2)
         else:
             row['rows_n1'], row['rows_n2'] = len(r1), len(r2)

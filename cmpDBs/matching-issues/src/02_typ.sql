@@ -248,3 +248,13 @@ INSERT INTO typ.t19_bit VALUES (1, B'1010000000000000');
 \endif
 CALL ref_meta.reg('T19', 'typ.t19_vector', 'row 1 changed, row 2 only on n1; repair n1 -> n2 fails for both (expected 4 dimensions, not 3)');
 CALL ref_meta.reg('T19', 'typ.t19_bit', 'row 1 changed, row 2 only on n1; repair n1 -> n2 fails (bit string length 8 does not match type bit(16))');
+
+-- T20: a stored generated column is the primary key.
+CREATE TABLE typ.t20_generated_key (a int, b int GENERATED ALWAYS AS (a * 10) STORED, v text, PRIMARY KEY (b));
+INSERT INTO typ.t20_generated_key (a, v) VALUES (1, 'x'), (2, 'y');
+\if :n1
+INSERT INTO typ.t20_generated_key (a, v) VALUES (3, 'only n1');
+\else
+UPDATE typ.t20_generated_key SET v = 'Y' WHERE a = 2;
+\endif
+CALL ref_meta.reg('T20', 'typ.t20_generated_key', 'row b = 20 changed, row b = 30 only on n1; a repair INSERT must not write b');
