@@ -360,6 +360,33 @@ Expect after step 2: sp.t21_enum_label: rows 2, 4, 6 changed by text
 Case T21, step 2: see t21_type_change. Run after the first comparison.
 ```
 
+## `t22_reg_rename`
+
+```
+Case T22: columns of the types regclass and regtype hold OIDs, but their
+text is the name of the object. A rename of the object on one node changes
+the text of the rows with no change of a row. One table has such a key.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of both tables (ACE: blockmap init, blockmap build
+          --block-size 2 for each table, blockmap table-diff);
+       2. t22_reg_rename_step on each node, then the second comparison
+          (ACE: blockmap table-diff).
+Expect after step 1: match for both tables.
+Expect after step 2: sp.t22_reg_value: rows 1 and 3 changed by text
+        (sp.t22_target / sp.t22_target_renamed, sp.t22_kind /
+        sp.t22_kind_renamed). sp.t22_reg_key: by text the key
+        sp.t22_target only on node 1 and sp.t22_target_renamed only on
+        node 2; by the operator = row 'sp.t22_target' is the same row on
+        both nodes and equal.
+```
+
+## `t22_reg_rename_step`
+
+```
+Case T22, step 2: see t22_reg_rename. Run after the first comparison.
+```
+
 ## `x04_versions`
 
 ```
@@ -405,6 +432,37 @@ Expect: rows 1, 2 equal (row 2 holds the UTF-8 bytes of the same text).
         on node 2, and must not fail on the bytes or write a broken report.
 ```
 
+## `x13_session_defaults`
+
+```
+Case X13: after the first comparison node 2 gets other defaults for the
+output settings of its database, and rows with keys of the types whose
+text depends on them change. A tool that reads changes in a session with
+these defaults (for example, from logical decoding) gets the keys in
+another text form.
+Stand: tool state between two steps. Two steps. The step changes
+       database settings of node 2 (ALTER DATABASE); a session that
+       starts later gets the new values.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of the six tables (ACE: blockmap init, blockmap build
+          --block-size 10 for each table, blockmap table-diff);
+       2. x13_session_defaults_step on each node, then the second
+          comparison (ACE: blockmap table-diff). At the end on node 2:
+          ALTER DATABASE <name> RESET ALL.
+Expect after step 1: match for all tables.
+Expect after step 2, for each table: the row with n = 10 changed, the row
+        with n = 20 only on node 1, one new row with n = 1000 only on
+        node 2. The text rule uses its own fixed settings, so the new
+        defaults of node 2 do not change the expected text.
+```
+
+## `x13_session_defaults_step`
+
+```
+Case X13, step 2: see x13_session_defaults. Run after the first comparison.
+The changes are made in a session with the new settings too.
+```
+
 ## `k17_broken_index`
 
 ```
@@ -425,6 +483,56 @@ Expect: both tables hold the same 3000 rows, and node 1 also holds the
         amcheck shows the damage: SELECT bt_index_check('sp.k17_broken_index_pkey');
         A comparison must not report "match"; rows found twice or not found
         by key must be reported, not hidden.
+```
+
+## `k25_toast_key`
+
+```
+Case K25: text keys of about 2300 bytes that do not compress, so each key
+is stored out of line (TOAST) in the row. An UPDATE that does not change
+the key writes no text of the key into the WAL; a DELETE writes it.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of sp.k25_toast_key (ACE: blockmap init, blockmap
+          build --block-size 10, blockmap table-diff);
+       2. k25_toast_key_step on each node, then the second comparison
+          (ACE: blockmap table-diff).
+Expect after step 1: match.
+Expect after step 2: the rows n = 10, 150 changed; the row n = 70 only on
+        node 1; the row n = 120 only on node 1 and a row with its key and
+        the suffix '-moved' only on node 2. The keys are the same on both
+        nodes; the column n gives the row.
+```
+
+## `k25_toast_key_step`
+
+```
+Case K25, step 2: see k25_toast_key. Run after the first comparison.
+```
+
+## `k26_cascade_key`
+
+```
+Case K26: the keys of a child table change through ON UPDATE CASCADE and
+its rows go through ON DELETE CASCADE: the statements name only the parent
+table.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of both tables (ACE: blockmap init, blockmap build
+          --block-size 10 for each table, blockmap table-diff);
+       2. k26_cascade_key_step on each node, then the second comparison
+          (ACE: blockmap table-diff).
+Expect after step 1: match for both tables.
+Expect after step 2: sp.k26_parent: parents 5 and 7 only on node 1,
+        parent 1005 only on node 2. sp.k26_child: the 3 rows of parent 5
+        and the 3 rows of parent 7 only on node 1, the 3 rows of parent
+        1005 only on node 2.
+```
+
+## `k26_cascade_key_step`
+
+```
+Case K26, step 2: see k26_cascade_key. Run after the first comparison.
 ```
 
 ## `d07_big_block`
@@ -473,6 +581,115 @@ Expect: the hypertable holds the same 2160 rows but 3 changed and 2 only on
         other names and other bounds on each node. A comparison through the
         hypertable finds the 5 rows. A comparison chunk by chunk cannot pair
         the chunks: it must say so and must not report thousands of rows.
+```
+
+## `s17_rename_swap`
+
+```
+Case S17: after the first comparison a table is renamed, and a new table
+with the same definition and rows takes its old name.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of sp.s17_swap and sp.s17_moved (ACE: blockmap init,
+          blockmap build --block-size 100 for both tables, blockmap
+          table-diff);
+       2. s17_rename_swap_step on each node, then the second comparison of
+          sp.s17_swap and sp.s17_moved_new (ACE: blockmap table-diff).
+Expect after step 1: match for both tables.
+Expect after step 2: sp.s17_swap: row 500 changed, row 1500 only on
+        node 1. sp.s17_moved_new: row 7 changed. sp.s17_swap is a new
+        table on both nodes: a tool that keeps its state by the name of the
+        table and reports a match for it is wrong. A refusal with a clear
+        message about a new or renamed table is right.
+```
+
+## `s17_rename_swap_step`
+
+```
+Case S17, step 2: see s17_rename_swap. Run after the first comparison.
+```
+
+## `s18_rewrite`
+
+```
+Case S18: the rows of a table change by a command that rewrites the table
+or bypasses the row changes of the WAL: TRUNCATE and a new load, VACUUM
+FULL, CLUSTER, and changes made while the table is unlogged.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of the four tables (ACE: blockmap init, blockmap
+          build --block-size 100 for each table, blockmap table-diff);
+       2. s18_rewrite_step on each node, then the second comparison (ACE:
+          blockmap table-diff).
+Expect after step 1: match for all four tables.
+Expect after step 2: sp.s18_truncate: rows 10, 1990 changed.
+        sp.s18_vacuum_full: row 20 changed. sp.s18_cluster: row 30
+        changed. sp.s18_unlogged: row 40 changed, row 41 only on node 1,
+        row 2041 only on node 2 (all three changes were made while the
+        table was unlogged on node 2, so they are not in the WAL). A table
+        in a publication cannot become unlogged; if the tool put it into
+        one, the step leaves this table as it is (with a warning), and the
+        right result for it is a match.
+```
+
+## `s18_rewrite_step`
+
+```
+Case S18, step 2: see s18_rewrite. Run after the first comparison.
+The new load of sp.s18_truncate is in the transaction of the TRUNCATE.
+The changes of sp.s18_unlogged are not in the WAL.
+```
+
+## `s19_add_column`
+
+```
+Case S19: a column is added with a default after the first comparison.
+The default is kept in the catalog, so the rows change their text without
+a row change in the WAL. The default differs between the nodes.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of both tables (ACE: blockmap init, blockmap build
+          --block-size 100 for each table, blockmap table-diff);
+       2. s19_add_column_step on each node, then the second comparison
+          (ACE: blockmap table-diff).
+Expect after step 1: match for both tables.
+Expect after step 2: sp.s19_add_default: all 2000 rows changed (column c
+        is 1 on node 1 and 2 on node 2). sp.s19_drop_column: row 5
+        changed (the only difference was in the dropped column, and row 5
+        was changed after the drop).
+```
+
+## `s19_add_column_step`
+
+```
+Case S19, step 2: see s19_add_column. Run after the first comparison.
+```
+
+## `s20_replica_identity`
+
+```
+Case S20: the replica identity of a table changes after the first
+comparison, and rows are deleted and updated. With FULL the WAL holds the
+whole old row. With USING INDEX on a unique index of another column it
+holds that column of the old row, not the primary key.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of both tables (ACE: blockmap init, blockmap build
+          --block-size 100 for each table, blockmap table-diff);
+       2. s20_replica_identity_step on each node, then the second
+          comparison (ACE: blockmap table-diff).
+Expect after step 1: match for both tables.
+Expect after step 2: sp.s20_full: row 100 only on node 1, row 200
+        changed. sp.s20_other_index: rows 300 and 401 only on node 1, row
+        4010 only on node 2 (the key of row 401 changed), row 400 changed.
+        A tool that cannot follow these changes must say so; a match is
+        wrong.
+```
+
+## `s20_replica_identity_step`
+
+```
+Case S20, step 2: see s20_replica_identity. Run after the first comparison.
 ```
 
 ## `r06_commit_ts`
@@ -574,6 +791,85 @@ Expect after step 2: 5 changed rows (ids 10000, 25000, 50000, 75000, 99990),
 
 ```
 Case V3, step 2: see v03_update_conflict. Run after mtree build.
+```
+
+## `v08_tx_shapes`
+
+```
+Case V8: changes after the first comparison that come in unusual shapes:
+a transaction that is rolled back, a subtransaction that is rolled back,
+many updates of one row in one transaction, a row inserted and deleted in
+one transaction, a row deleted and inserted again with other values, a
+swap of two keys, a key moved far away, MERGE, and INSERT ... ON CONFLICT.
+Stand: tool state between two steps. Two steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of sp.v08_shapes (ACE: blockmap init, blockmap build
+          --block-size 100, blockmap table-diff);
+       2. v08_tx_shapes_step on each node, then the second comparison
+          (ACE: blockmap table-diff).
+Expect after step 1: match.
+Expect after step 2: changed: rows 30, 40, 60, 70, 71, 90, 91; only on
+        node 1: row 80; only on node 2: rows 100080, 2001. Rows 10, 20 and
+        50 are equal: their changes were rolled back or cancel out.
+```
+
+## `v08_tx_shapes_step`
+
+```
+Case V8, step 2: see v08_tx_shapes. Run after the first comparison.
+```
+
+## `v09_prepared`
+
+```
+Case V9: a prepared transaction (two-phase commit) changes rows after the
+first comparison. Its changes are visible only after COMMIT PREPARED.
+Stand: tool state between two steps; max_prepared_transactions > 0 on
+       node 2. Three steps.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of sp.v09_prepared (ACE: blockmap init, blockmap
+          build --block-size 100, blockmap table-diff);
+       2. v09_prepared_step on each node (it prepares a transaction on
+          node 2), then the second comparison (ACE: blockmap table-diff);
+       3. on node 2: COMMIT PREPARED 'v09_prepared'; then the third
+          comparison (ACE: blockmap table-diff). At the end ROLLBACK
+          PREPARED 'v09_prepared' if step 3 was not run: a prepared
+          transaction holds its locks and the WAL.
+Expect after step 1 and after step 2: match.
+Expect after step 3: row 500 changed, row 501 only on node 1, row 2001
+        only on node 2.
+```
+
+## `v09_prepared_step`
+
+```
+Case V9, step 2: see v09_prepared. Run after the first comparison.
+```
+
+## `v10_big_transaction`
+
+```
+Case V10: one large transaction after the first comparison. Its changes do
+not fit into logical_decoding_work_mem, so logical decoding writes them to
+disk before the commit.
+Stand: tool state between two steps. Two steps. The step lowers
+       logical_decoding_work_mem for the database of node 2 (ALTER
+       DATABASE); a session that starts later gets the new value.
+Run:   1. this script on both nodes (the same data), then the first
+          comparison of sp.v10_big (ACE: blockmap init, blockmap build
+          --block-size 1000, blockmap table-diff);
+       2. v10_big_transaction_step on each node, then the second
+          comparison (ACE: blockmap table-diff). At the end on node 2:
+          ALTER DATABASE <name> RESET logical_decoding_work_mem.
+Expect after step 1: match.
+Expect after step 2: rows 1 .. 20000 changed, rows 150001 .. 151000 only
+        on node 1. All changes are in one transaction on node 2.
+```
+
+## `v10_big_transaction_step`
+
+```
+Case V10, step 2: see v10_big_transaction. Run after the first comparison.
 ```
 
 ## `p01_upgrade`

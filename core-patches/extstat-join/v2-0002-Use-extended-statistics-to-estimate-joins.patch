@@ -1,0 +1,2446 @@
+From c3c482c1c34b40bed1c89c67c0eecdbb356cb52d Mon Sep 17 00:00:00 2001
+From: Andrei Lepikhov <lepihov@gmail.com>
+Date: Mon, 14 Dec 2026 12:52:13 +0000
+Subject: [PATCH v2 2/4] Use extended statistics to estimate joins
+
+Extended statistics were so far used only for restrictions on a single
+relation.  Use MCV statistics for equality join clauses too: when an MCV
+statistics object on each side of a join covers all the equality clauses
+between the two relations, combine the two MCV lists the same way
+eqjoinsel_inner combines per-column MCVs.  This captures correlations
+between the join keys, which the per-clause estimates multiply as if
+they were independent.
+
+Restrictions on the joined relations covered by the same statistics
+objects are taken into account too, so we estimate the conditional
+probability P(join clauses | baserel restrictions).  That's also why a
+single join clause is estimated this way when (and only when) there are
+such restrictions; clauselist_selectivity_ext no longer skips straight
+to clause_selectivity_ext for a single join clause in that case.
+
+Details:
+
+- The join clauses may cover just some dimensions of the MCV, so the
+  items are grouped by the distinct values of the join keys first.
+  eqjoinsel_inner's (nd - nvalues) correction for the data outside the
+  MCV is used only when the keys cover all dimensions, as otherwise the
+  key values appear outside the MCV too.  MCV items and rows with NULL
+  join keys never match.
+
+- Join clauses derived from equivalence classes may reference any member
+  of the class on each side, depending on the query and the join order.
+  As all those members are equal, we pick the pair of relations having
+  members in most classes and build the clauses from those, so the
+  estimate doesn't depend on how the query was written.
+
+- Matching MCV items calls the join operators on the stored values, so
+  with non-leakproof operators the user must be able to read all rows of
+  the columns, as for single-relation estimates.
+
+- Only statistics matching the relation's inheritance mode are used, and
+  partitionwise child joins use the partitions' own statistics.
+  Expressions on the nullable side of outer joins are matched after
+  stripping the nulling markers.
+
+- Semi- and anti-joins are not supported, and the inner-join selectivity
+  in compute_semi_anti_join_factors() doesn't use extended statistics
+  either, to stay consistent with the semi-join selectivity.
+
+- Join clauses estimated before the relation sizes (such as OR clauses
+  in extract_restriction_or_clauses) are left to the regular estimation,
+  as the restrictions may not be final yet.
+
+The new enable_join_extended_stats parameter (on by default) turns
+this off, as statistics objects created for single-table estimates now
+change join estimates too.
+
+Known limitations: per-clause estimates used for costing (e.g. in
+approx_tuple_count) and for parameterized paths still assume
+independence, like with foreign-key based estimates; the estimate of
+the data outside the MCV relies on estimate_num_groups, so ndistinct
+statistics help.
+
+Author: Tomas Vondra <tomas.vondra@postgresql.org>
+Author: Andrei Lepikhov <lepihov@gmail.com>
+Discussion: https://postgr.es/m/c8c0ff31-3a8a-7562-bbd3-78b2ec65f16c@enterprisedb.com
+---
+ doc/src/sgml/config.sgml                      |  17 +
+ doc/src/sgml/ref/create_statistics.sgml       |  14 +-
+ src/backend/optimizer/path/clausesel.c        |  22 +-
+ src/backend/optimizer/path/costsize.c         |  16 +-
+ src/backend/statistics/extended_stats.c       | 698 ++++++++++++++++++
+ src/backend/statistics/mcv.c                  | 578 +++++++++++++++
+ src/backend/utils/misc/guc_parameters.dat     |   7 +
+ src/backend/utils/misc/guc_tables.c           |   1 +
+ src/backend/utils/misc/postgresql.conf.sample |   1 +
+ .../statistics/extended_stats_internal.h      |  13 +
+ src/include/statistics/statistics.h           |  10 +
+ src/test/regress/expected/stats_ext.out       | 485 ++++++++++++
+ src/test/regress/expected/sysviews.out        |   3 +-
+ src/test/regress/sql/stats_ext.sql            | 240 ++++++
+ src/tools/pgindent/typedefs.list              |   5 +
+ 15 files changed, 2100 insertions(+), 10 deletions(-)
+
+diff --git a/doc/src/sgml/config.sgml b/doc/src/sgml/config.sgml
+index 35f6d5eb2e8..b67302e115e 100644
+--- a/doc/src/sgml/config.sgml
++++ b/doc/src/sgml/config.sgml
+@@ -6093,6 +6093,23 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
+       </listitem>
+      </varlistentry>
+ 
++     <varlistentry id="guc-enable-join-extended-stats" xreflabel="enable_join_extended_stats">
++      <term><varname>enable_join_extended_stats</varname> (<type>boolean</type>)
++      <indexterm>
++       <primary><varname>enable_join_extended_stats</varname> configuration parameter</primary>
++      </indexterm>
++      </term>
++      <listitem>
++       <para>
++        Enables or disables the query planner's use of extended statistics
++        (<literal>mcv</literal> lists) to estimate join clauses, see
++        <xref linkend="sql-createstatistics"/>.  When disabled, extended
++        statistics are only used for restrictions on individual tables.
++        The default is <literal>on</literal>.
++       </para>
++      </listitem>
++     </varlistentry>
++
+      <varlistentry id="guc-enable-material" xreflabel="enable_material">
+       <term><varname>enable_material</varname> (<type>boolean</type>)
+       <indexterm>
+diff --git a/doc/src/sgml/ref/create_statistics.sgml b/doc/src/sgml/ref/create_statistics.sgml
+index 5cc1d51b4b3..2b4e0c12438 100644
+--- a/doc/src/sgml/ref/create_statistics.sgml
++++ b/doc/src/sgml/ref/create_statistics.sgml
+@@ -185,9 +185,17 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
+   </para>
+ 
+   <para>
+-   Extended statistics are not currently used by the planner for selectivity
+-   estimations made for table joins.  This limitation will likely be removed
+-   in a future version of <productname>PostgreSQL</productname>.
++   The planner can also use <literal>mcv</literal> statistics to estimate
++   equality join clauses of inner and outer joins (but not semi-joins or
++   anti-joins), when statistics objects on both joined tables cover all the
++   equality clauses between them.  The restrictions on the joined tables
++   covered by the same statistics objects are taken into account, which helps
++   when they are correlated with the join keys; a single join clause is only
++   estimated this way when there are such restrictions.  This does not apply
++   to the joins of individual partitions in a partitionwise join unless the
++   partitions have their own statistics objects.  Other kinds of extended
++   statistics are not used for join estimates.  Using extended statistics
++   for joins can be disabled with <xref linkend="guc-enable-join-extended-stats"/>.
+   </para>
+  </refsect1>
+ 
+diff --git a/src/backend/optimizer/path/clausesel.c b/src/backend/optimizer/path/clausesel.c
+index c22cbfc9ca0..47065faba4d 100644
+--- a/src/backend/optimizer/path/clausesel.c
++++ b/src/backend/optimizer/path/clausesel.c
+@@ -130,12 +130,24 @@ clauselist_selectivity_ext(PlannerInfo *root,
+ 
+ 	/*
+ 	 * If there's exactly one clause, just go directly to
+-	 * clause_selectivity_ext(). None of what we might do below is relevant.
++	 * clause_selectivity_ext(). None of what we might do below is relevant,
++	 * except for a single join clause: extended statistics may still improve
++	 * its estimate by considering the baserel restrictions.
+ 	 */
+ 	if (list_length(clauses) == 1)
++	{
++		if (use_extended_stats)
++		{
++			s1 = statext_clauselist_join_selectivity(root, clauses, varRelid,
++													 sjinfo, &estimatedclauses);
++			if (estimatedclauses != NULL)
++				return s1;
++		}
++
+ 		return clause_selectivity_ext(root, (Node *) linitial(clauses),
+ 									  varRelid, jointype, sjinfo,
+ 									  use_extended_stats);
++	}
+ 
+ 	/*
+ 	 * Determine if these clauses reference a single relation.  If so, and if
+@@ -155,6 +167,14 @@ clauselist_selectivity_ext(PlannerInfo *root,
+ 											&estimatedclauses, false);
+ 	}
+ 
++	/*
++	 * Try applying extended statistics to join clauses.  This returns quickly
++	 * if there are no supported join clauses.
++	 */
++	if (use_extended_stats)
++		s1 *= statext_clauselist_join_selectivity(root, clauses, varRelid,
++												  sjinfo, &estimatedclauses);
++
+ 	/*
+ 	 * Apply normal selectivity estimates for remaining clauses. We'll be
+ 	 * careful to skip any clauses which were already estimated above.
+diff --git a/src/backend/optimizer/path/costsize.c b/src/backend/optimizer/path/costsize.c
+index ec7c54b15aa..4561a6a0aa1 100644
+--- a/src/backend/optimizer/path/costsize.c
++++ b/src/backend/optimizer/path/costsize.c
+@@ -5420,11 +5420,17 @@ compute_semi_anti_join_factors(PlannerInfo *root,
+ 	{
+ 		init_dummy_sjinfo(&norm_sjinfo, outerrel->relids, innerrel->relids);
+ 
+-		nselec = clauselist_selectivity(root,
+-										joinquals,
+-										0,
+-										JOIN_INNER,
+-										&norm_sjinfo);
++		/*
++		 * Don't use extended statistics here, as they're not used for the
++		 * semi/anti join selectivity above either, and mixing the two
++		 * estimators would skew avgmatch.
++		 */
++		nselec = clauselist_selectivity_ext(root,
++											joinquals,
++											0,
++											JOIN_INNER,
++											&norm_sjinfo,
++											false);
+ 
+ 		/*
+ 		 * jselec can be interpreted as the fraction of outer-rel rows that
+diff --git a/src/backend/statistics/extended_stats.c b/src/backend/statistics/extended_stats.c
+index 08b5808bf27..c500b88e018 100644
+--- a/src/backend/statistics/extended_stats.c
++++ b/src/backend/statistics/extended_stats.c
+@@ -18,21 +18,26 @@
+ 
+ #include "access/detoast.h"
+ #include "access/genam.h"
++#include "access/stratnum.h"
+ #include "access/htup_details.h"
+ #include "access/table.h"
+ #include "catalog/indexing.h"
+ #include "catalog/pg_statistic_ext.h"
+ #include "catalog/pg_statistic_ext_data.h"
++#include "catalog/pg_type.h"
+ #include "commands/defrem.h"
+ #include "commands/progress.h"
+ #include "executor/executor.h"
+ #include "miscadmin.h"
++#include "nodes/makefuncs.h"
+ #include "nodes/nodeFuncs.h"
+ #include "optimizer/optimizer.h"
++#include "optimizer/pathnode.h"
+ #include "parser/parsetree.h"
+ #include "pgstat.h"
+ #include "postmaster/autovacuum.h"
+ #include "rewrite/rewriteHandler.h"
++#include "rewrite/rewriteManip.h"
+ #include "statistics/extended_stats_internal.h"
+ #include "statistics/statistics.h"
+ #include "utils/acl.h"
+@@ -47,6 +52,9 @@
+ #include "utils/selfuncs.h"
+ #include "utils/syscache.h"
+ 
++/* GUC parameter */
++bool		enable_join_extended_stats = true;
++
+ /*
+  * To avoid consuming too much memory during analysis and/or too much space
+  * in the resulting pg_statistic rows, we ignore varlena datums that are wider
+@@ -99,6 +107,8 @@ static AnlExprData *build_expr_data(List *exprs, int stattarget);
+ static StatsBuildData *make_build_data(Relation rel, StatExtEntry *stat,
+ 									   int numrows, HeapTuple *rows,
+ 									   VacAttrStats **stats, int stattarget);
++static bool stat_covers_expressions(StatisticExtInfo *stat, List *exprs,
++									Bitmapset **expr_idxs);
+ 
+ static inline void
+ report_ext_stats_not_computed(Relation onerel, StatExtEntry *stat)
+@@ -2619,3 +2629,691 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
+ 
+ 	return result;
+ }
++
++/*
++ * statext_join_arg_relid
++ *		Get the relation referenced by one side of a join clause.
++ *
++ * Outer joins nulling the Vars are ignored, as the statistics describe the
++ * relation itself.  Child relations of partitionwise joins are accepted.
++ * Returns -1 unless exactly one such relation is referenced.
++ */
++int
++statext_join_arg_relid(PlannerInfo *root, Node *expr)
++{
++	return statext_join_relids_relid(root, pull_varnos(root, expr));
++}
++
++/*
++ * Is the relation a base relation, or a child of one?
++ */
++static bool
++statext_join_rel_ok(PlannerInfo *root, int relid)
++{
++	RelOptInfo *rel = find_base_rel_noerr(root, relid);
++
++	return (rel != NULL &&
++			(rel->reloptkind == RELOPT_BASEREL ||
++			 rel->reloptkind == RELOPT_OTHER_MEMBER_REL));
++}
++
++/*
++ * statext_join_relids_relid
++ *		The same as statext_join_arg_relid, for already known relids.
++ */
++int
++statext_join_relids_relid(PlannerInfo *root, Relids relids)
++{
++	int			relid;
++
++	if (!bms_get_singleton_member(relids, &relid))
++	{
++		Relids		baserelids = bms_difference(relids, root->outer_join_rels);
++		bool		single = bms_get_singleton_member(baserelids, &relid);
++
++		bms_free(baserelids);
++		if (!single)
++			return -1;
++	}
++
++	if (!statext_join_rel_ok(root, relid))
++		return -1;
++
++	return relid;
++}
++
++/*
++ * statext_join_arg_expr
++ *		Prepare one side of a join clause for matching to statistics.
++ *
++ * Strips binary-compatible relabeling (like examine_opclause_args), and
++ * nulling markers of outer joins, which the statistics expressions don't
++ * have.
++ */
++Node *
++statext_join_arg_expr(PlannerInfo *root, Node *expr)
++{
++	while (IsA(expr, RelabelType))
++		expr = (Node *) ((RelabelType *) expr)->arg;
++
++	if (!IsA(expr, Var) && !bms_is_empty(root->outer_join_rels))
++		expr = remove_nulling_relids(expr, root->outer_join_rels, NULL);
++
++	return expr;
++}
++
++/*
++ * statext_determine_join_restrictions
++ *		Get baserel restrictions covered by the statistics object.
++ *
++ * Returns the baserel RestrictInfos compatible with extended statistics and
++ * covered by the given statistics object.  When estimating a join, these let
++ * us calculate the conditional probability
++ *
++ *	P(join clauses | baserel restrictions)
++ *
++ * which should be a better estimate than just P(join clauses).
++ */
++static List *
++statext_determine_join_restrictions(PlannerInfo *root, RelOptInfo *rel,
++									StatisticExtInfo *info)
++{
++	ListCell   *lc;
++	List	   *conditions = NIL;
++
++	foreach(lc, rel->baserestrictinfo)
++	{
++		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
++		Bitmapset  *attnums = NULL;
++		List	   *exprs = NIL;
++
++		if (!statext_is_compatible_clause(root, (Node *) rinfo, rel->relid,
++										  &attnums, &exprs))
++			continue;
++
++		if (!bms_is_subset(attnums, info->keys) ||
++			!stat_covers_expressions(info, exprs, NULL))
++			continue;
++
++		conditions = lappend(conditions, rinfo);
++	}
++
++	return conditions;
++}
++
++/*
++ * statext_find_matching_mcv
++ *		Search for an MCV statistics object covering all the given attributes
++ *		and expressions.
++ *
++ * We require the statistics object to cover all the join clauses of a pair of
++ * relations, which keeps the estimation simple.  Among the candidates, we
++ * prefer the one covering more baserel restrictions (allowing conditional
++ * probability), and then the smaller one, on the assumption that fewer
++ * columns mean the MCV represents a larger fraction of the data.  Only
++ * statistics built for the relation's inheritance mode can be loaded.
++ *
++ * On success, *conditions is set to the baserel restrictions covered by the
++ * chosen statistics object.
++ */
++static StatisticExtInfo *
++statext_find_matching_mcv(PlannerInfo *root, RelOptInfo *rel,
++						  Bitmapset *attnums, List *exprs, List **conditions)
++{
++	bool		inh = root->simple_rte_array[rel->relid]->inh;
++	ListCell   *l;
++	StatisticExtInfo *mcv = NULL;
++	List	   *mcv_conditions = NIL;
++
++	foreach(l, rel->statlist)
++	{
++		StatisticExtInfo *stat = (StatisticExtInfo *) lfirst(l);
++		List	   *stat_conditions;
++
++		if (stat->kind != STATS_EXT_MCV || stat->inherit != inh)
++			continue;
++
++		if (!bms_is_subset(attnums, stat->keys) ||
++			!stat_covers_expressions(stat, exprs, NULL))
++			continue;
++
++		stat_conditions = statext_determine_join_restrictions(root, rel, stat);
++
++		if (mcv == NULL ||
++			list_length(stat_conditions) > list_length(mcv_conditions) ||
++			(list_length(stat_conditions) == list_length(mcv_conditions) &&
++			 bms_num_members(stat->keys) + list_length(stat->exprs) <
++			 bms_num_members(mcv->keys) + list_length(mcv->exprs)))
++		{
++			mcv = stat;
++			mcv_conditions = stat_conditions;
++		}
++	}
++
++	*conditions = mcv_conditions;
++	return mcv;
++}
++
++/*
++ * statext_rel_has_join_mcv
++ *		Quick check whether a relation may have an MCV usable for a join.
++ */
++static bool
++statext_rel_has_join_mcv(PlannerInfo *root, int relid)
++{
++	RelOptInfo *rel = find_base_rel(root, relid);
++	bool		inh = root->simple_rte_array[relid]->inh;
++	ListCell   *lc;
++
++	foreach(lc, rel->statlist)
++	{
++		StatisticExtInfo *stat = (StatisticExtInfo *) lfirst(lc);
++
++		if (stat->kind == STATS_EXT_MCV && stat->inherit == inh)
++			return true;
++	}
++
++	return false;
++}
++
++/*
++ * statext_is_supported_join_clause
++ *		Check if a join clause may be estimated using extended statistics.
++ *
++ * Only equality clauses (Expr = Expr) are supported, each side referencing
++ * exactly one relation, and different relations on each side.  On success,
++ * *relids is set to the two relations.
++ *
++ * As a cheap pre-check, at least one of the relations must have an MCV.
++ */
++static bool
++statext_is_supported_join_clause(PlannerInfo *root, Node *clause,
++								 Bitmapset **relids)
++{
++	RestrictInfo *rinfo;
++	OpExpr	   *opclause;
++	int			relid1,
++				relid2;
++	ListCell   *lc;
++
++	if (!IsA(clause, RestrictInfo))
++		return false;
++
++	rinfo = (RestrictInfo *) clause;
++	clause = (Node *) rinfo->clause;
++
++	if (rinfo->pseudoconstant || rinfo->num_base_rels != 2 ||
++		!is_opclause(clause) || list_length(((OpExpr *) clause)->args) != 2)
++		return false;
++
++	opclause = (OpExpr *) clause;
++
++	/* each side references a single relation, different ones */
++	relid1 = statext_join_relids_relid(root, rinfo->left_relids);
++	relid2 = statext_join_relids_relid(root, rinfo->right_relids);
++	if (relid1 < 0 || relid2 < 0 || relid1 == relid2)
++		return false;
++
++	if (!statext_rel_has_join_mcv(root, relid1) &&
++		!statext_rel_has_join_mcv(root, relid2))
++		return false;
++
++	/* no extended statistics on system attributes */
++	foreach(lc, opclause->args)
++	{
++		Node	   *expr = (Node *) lfirst(lc);
++
++		while (IsA(expr, RelabelType))
++			expr = (Node *) ((RelabelType *) expr)->arg;
++
++		if (IsA(expr, Var) &&
++			!AttrNumberIsForUserDefinedAttr(((Var *) expr)->varattno))
++			return false;
++	}
++
++	if (get_oprjoin(opclause->opno) != F_EQJOINSEL)
++		return false;
++
++	*relids = bms_add_member(bms_make_singleton(relid1), relid2);
++	return true;
++}
++
++/*
++ * A pair of joined relations, with the join clauses between them.
++ */
++typedef struct JoinPairInfo
++{
++	Bitmapset  *rels;			/* the two joined relations */
++	List	   *clauses;		/* join clauses (OpExpr, no RestrictInfo) */
++	Bitmapset  *clause_idxs;	/* positions of the clauses in the input list */
++} JoinPairInfo;
++
++/*
++ * statext_build_ec_pair
++ *		Build a join pair from the clauses derived from equivalence classes.
++ *
++ * Join clauses generated from equivalence classes reference some member of
++ * the class on each side of the join, picked depending on the order of the
++ * members and the join order.  As all the members on one side are known to
++ * be equal, we're free to pick any of them.  So we pick a single pair of
++ * relations, one on each side, having members in as many of the classes as
++ * possible, and build the join clauses from those members.  That makes the
++ * estimate independent of how the query was written, and lets one pair of
++ * statistics objects cover all the classes.
++ *
++ * Returns false if there are not at least two classes to combine.  Otherwise
++ * fills *pair and sets *taken to the positions of the clauses it replaces.
++ */
++static bool
++statext_build_ec_pair(PlannerInfo *root, List *clauses,
++					  SpecialJoinInfo *sjinfo, Bitmapset *estimatedclauses,
++					  JoinPairInfo *pair, Bitmapset **taken)
++{
++	List	   *ecs = NIL;
++	List	   *ec_idxs = NIL;
++	ListCell   *lc;
++	int			best_rel1 = -1,
++				best_rel2 = -1,
++				best_count = 1;
++	int			r1,
++				r2;
++
++	/* only plain inner joins, where both sides are the input relations */
++	if (sjinfo->jointype != JOIN_INNER || sjinfo->ojrelid != 0)
++		return false;
++
++	/* collect the classes, and the positions of their clauses */
++	foreach(lc, clauses)
++	{
++		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
++		EquivalenceClass *ec;
++		ListCell   *lc2;
++		int			pos;
++
++		if (!IsA(rinfo, RestrictInfo) ||
++			bms_is_member(foreach_current_index(lc), estimatedclauses))
++			continue;
++
++		ec = rinfo->parent_ec;
++		if (ec == NULL || ec->ec_has_volatile || ec->ec_has_const ||
++			ec->ec_opfamilies == NIL)
++			continue;
++
++		pos = -1;
++		foreach(lc2, ecs)
++		{
++			if (lfirst(lc2) == ec)
++			{
++				pos = foreach_current_index(lc2);
++				break;
++			}
++		}
++		if (pos < 0)
++		{
++			ecs = lappend(ecs, ec);
++			ec_idxs = lappend(ec_idxs, NULL);
++			pos = list_length(ecs) - 1;
++		}
++
++		lfirst(list_nth_cell(ec_idxs, pos)) =
++			bms_add_member(list_nth(ec_idxs, pos), foreach_current_index(lc));
++	}
++
++	if (list_length(ecs) < 2)
++		return false;
++
++	/* find the pair of relations with members in the most classes */
++	r1 = -1;
++	while ((r1 = bms_next_member(sjinfo->min_lefthand, r1)) >= 0)
++	{
++		if (!statext_join_rel_ok(root, r1) ||
++			!statext_rel_has_join_mcv(root, r1))
++			continue;
++
++		r2 = -1;
++		while ((r2 = bms_next_member(sjinfo->min_righthand, r2)) >= 0)
++		{
++			int			count = 0;
++
++			if (!statext_join_rel_ok(root, r2) ||
++				!statext_rel_has_join_mcv(root, r2))
++				continue;
++
++			foreach(lc, ecs)
++			{
++				EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
++
++				if (bms_is_member(r1, ec->ec_relids) &&
++					bms_is_member(r2, ec->ec_relids))
++					count++;
++			}
++
++			if (count > best_count)
++			{
++				best_rel1 = r1;
++				best_rel2 = r2;
++				best_count = count;
++			}
++		}
++	}
++
++	if (best_rel1 < 0)
++		return false;
++
++	/* build the join clauses from the members of the two relations */
++	memset(pair, 0, sizeof(JoinPairInfo));
++	*taken = NULL;
++
++	foreach(lc, ecs)
++	{
++		EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
++		EquivalenceMember *em1 = NULL,
++				   *em2 = NULL;
++		Oid			opno = InvalidOid;
++		ListCell   *lc2;
++
++		foreach(lc2, ec->ec_members)
++		{
++			EquivalenceMember *em = (EquivalenceMember *) lfirst(lc2);
++			int			relid;
++
++			if (em->em_is_const)
++				continue;
++
++			relid = statext_join_relids_relid(root, em->em_relids);
++			if (relid == best_rel1 && em1 == NULL)
++				em1 = em;
++			else if (relid == best_rel2 && em2 == NULL)
++				em2 = em;
++		}
++
++		if (em1 == NULL || em2 == NULL)
++			continue;
++
++		foreach(lc2, ec->ec_opfamilies)
++		{
++			opno = get_opfamily_member(lfirst_oid(lc2), em1->em_datatype,
++									   em2->em_datatype, BTEqualStrategyNumber);
++			if (OidIsValid(opno))
++				break;
++		}
++
++		if (!OidIsValid(opno) || get_oprjoin(opno) != F_EQJOINSEL)
++			continue;
++
++		pair->clauses = lappend(pair->clauses,
++								make_opclause(opno, BOOLOID, false,
++											  copyObject(em1->em_expr),
++											  copyObject(em2->em_expr),
++											  InvalidOid, ec->ec_collation));
++		*taken = bms_add_members(*taken,
++								 list_nth(ec_idxs, foreach_current_index(lc)));
++	}
++
++	if (list_length(pair->clauses) < 2)
++	{
++		list_free_deep(pair->clauses);
++		bms_free(*taken);
++		return false;
++	}
++
++	pair->rels = bms_add_member(bms_make_singleton(best_rel1), best_rel2);
++	pair->clause_idxs = bms_copy(*taken);
++
++	return true;
++}
++
++/*
++ * statext_build_join_pairs
++ *		Group the supported, not yet estimated, join clauses by the pair of
++ *		relations they join.
++ *
++ * Returns NULL (and *npairs = 0) if there's nothing to estimate.
++ */
++static JoinPairInfo *
++statext_build_join_pairs(PlannerInfo *root, List *clauses,
++						 SpecialJoinInfo *sjinfo, Bitmapset *estimatedclauses,
++						 int *npairs)
++{
++	JoinPairInfo *info = NULL;
++	JoinPairInfo ecpair;
++	Bitmapset  *taken = NULL;
++	int			cnt = 0;
++	ListCell   *lc;
++
++	/* there can't be more pairs than clauses */
++	if (statext_build_ec_pair(root, clauses, sjinfo, estimatedclauses,
++							  &ecpair, &taken))
++	{
++		info = palloc0_array(JoinPairInfo, list_length(clauses));
++		info[cnt++] = ecpair;
++	}
++
++	foreach(lc, clauses)
++	{
++		int			listidx = foreach_current_index(lc);
++		Bitmapset  *relids;
++		int			i;
++
++		if (bms_is_member(listidx, estimatedclauses) ||
++			bms_is_member(listidx, taken))
++			continue;
++
++		if (!statext_is_supported_join_clause(root, (Node *) lfirst(lc),
++											  &relids))
++			continue;
++
++		if (info == NULL)
++			info = palloc0_array(JoinPairInfo, list_length(clauses));
++
++		for (i = 0; i < cnt; i++)
++		{
++			if (bms_equal(relids, info[i].rels))
++				break;
++		}
++
++		if (i == cnt)
++			info[cnt++].rels = relids;
++		else
++			bms_free(relids);
++
++		info[i].clauses = lappend(info[i].clauses,
++								  lfirst_node(RestrictInfo, lc)->clause);
++		info[i].clause_idxs = bms_add_member(info[i].clause_idxs, listidx);
++	}
++
++	bms_free(taken);
++
++	*npairs = cnt;
++	return info;
++}
++
++/*
++ * statext_pick_join_stats
++ *		Pick an extended statistics object covering one side (relation index
++ *		0 or 1) of the join clauses of a pair.
++ *
++ * Returns NULL if there's no suitable statistics object, or if the join
++ * operators might leak MCV values the user is not allowed to see.  Sets
++ * *conditions to the baserel restrictions covered by the statistics.
++ */
++static StatisticExtInfo *
++statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
++						RelOptInfo *rel, List **conditions)
++{
++	int			relid = rel->relid;
++	ListCell   *lc;
++	Bitmapset  *attnums = NULL;
++	List	   *exprs = NIL;
++	bool		leakproof = true;
++
++	*conditions = NIL;
++
++	if (!statext_rel_has_join_mcv(root, relid))
++		return NULL;
++
++	/* collect attnums of plain Vars and other expressions for this rel */
++	foreach(lc, info->clauses)
++	{
++		OpExpr	   *opclause = lfirst_node(OpExpr, lc);
++		ListCell   *lc2;
++
++		if (leakproof)
++			leakproof = get_func_leakproof(get_opcode(opclause->opno));
++
++		foreach(lc2, opclause->args)
++		{
++			Node	   *arg = (Node *) lfirst(lc2);
++
++			if (statext_join_arg_relid(root, arg) != relid)
++				continue;
++
++			arg = statext_join_arg_expr(root, arg);
++
++			if (IsA(arg, Var))
++			{
++				/* rejected by statext_is_supported_join_clause */
++				Assert(AttrNumberIsForUserDefinedAttr(((Var *) arg)->varattno));
++
++				attnums = bms_add_member(attnums, ((Var *) arg)->varattno);
++			}
++			else
++				exprs = lappend(exprs, arg);
++		}
++	}
++
++	/*
++	 * Matching the MCV items calls the join operators on the stored values,
++	 * so with a non-leakproof operator the user must be allowed to read all
++	 * rows of the columns involved.  See statext_is_compatible_clause.  (The
++	 * hash and equality functions used to match and group the items are not
++	 * checked, same as in eqjoinsel.)
++	 */
++	if (!leakproof)
++	{
++		Bitmapset  *cols;
++
++		cols = bms_offset_members(attnums,
++								  0 - FirstLowInvalidHeapAttributeNumber);
++		if (exprs != NIL)
++			pull_varattnos((Node *) exprs, relid, &cols);
++
++		if (!all_rows_selectable(root, relid, cols))
++			return NULL;
++	}
++
++	return statext_find_matching_mcv(root, rel, attnums, exprs, conditions);
++}
++
++/*
++ * statext_join_estimate
++ *		Estimate the join clauses of one pair of relations.
++ *
++ * Returns -1 if there are no suitable statistics.
++ */
++static Selectivity
++statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
++					  RelOptInfo *rel1, RelOptInfo *rel2)
++{
++	StatisticExtInfo *stat1;
++	StatisticExtInfo *stat2;
++	List	   *conditions1;
++	List	   *conditions2;
++	Selectivity sel = -1;
++
++	stat1 = statext_pick_join_stats(root, info, rel1, &conditions1);
++	stat2 = statext_pick_join_stats(root, info, rel2, &conditions2);
++
++	/*
++	 * A single join clause is only worth it with baserel restrictions covered
++	 * by the statistics; otherwise the per-column statistics describe it at
++	 * least as well.
++	 */
++	if (list_length(info->clauses) == 1 &&
++		conditions1 == NIL && conditions2 == NIL)
++		sel = -1;
++	else if (stat1 && stat2)
++		sel = mcv_combine_extended(root, rel1, rel2, stat1, stat2,
++								   conditions1, conditions2, info->clauses);
++	else
++		sel = -1;
++
++	list_free(conditions1);
++	list_free(conditions2);
++
++	return sel;
++}
++
++/*
++ * statext_clauselist_join_selectivity
++ *		Estimate join clauses using extended statistics.
++ *
++ * For each pair of joined relations we look for an extended MCV covering the
++ * join clauses on each side, and combine the two MCVs similarly to
++ * eqjoinsel_inner.  Estimated clauses are added to *estimatedclauses, the
++ * rest is left for the regular estimation.
++ *
++ * Returns 1.0 quickly when there's nothing to do, so callers don't need to
++ * check anything first.
++ */
++Selectivity
++statext_clauselist_join_selectivity(PlannerInfo *root, List *clauses,
++									int varRelid, SpecialJoinInfo *sjinfo,
++									Bitmapset **estimatedclauses)
++{
++	JoinPairInfo *info;
++	int			ninfo;
++	Selectivity s = 1.0;
++
++	if (!enable_join_extended_stats)
++		return 1.0;
++
++	/* evaluated as a restriction clause (see treat_as_join_clause) */
++	if (varRelid != 0 || sjinfo == NULL)
++		return 1.0;
++
++	/* we mimic eqjoinsel_inner, so semi/anti joins are not supported */
++	if (sjinfo->jointype != JOIN_INNER &&
++		sjinfo->jointype != JOIN_LEFT &&
++		sjinfo->jointype != JOIN_FULL)
++		return 1.0;
++
++	info = statext_build_join_pairs(root, clauses, sjinfo, *estimatedclauses,
++									&ninfo);
++
++	for (int i = 0; i < ninfo; i++)
++	{
++		int			relid1 = bms_next_member(info[i].rels, -1);
++		int			relid2 = bms_next_member(info[i].rels, relid1);
++		RelOptInfo *rel1 = find_base_rel(root, relid1);
++		RelOptInfo *rel2 = find_base_rel(root, relid2);
++		Selectivity sel;
++
++		/*
++		 * Join clauses may get estimated before the sizes of the relations
++		 * (e.g. by extract_restriction_or_clauses), when their restrictions
++		 * may not be final yet.  Leave those to the regular estimation.
++		 */
++		if (rel1->rows <= 0 || rel2->rows <= 0)
++			continue;
++
++		sel = statext_join_estimate(root, &info[i], rel1, rel2);
++		if (sel < 0)
++			continue;
++
++		s *= sel;
++		*estimatedclauses = bms_add_members(*estimatedclauses,
++											info[i].clause_idxs);
++	}
++
++	for (int i = 0; i < ninfo; i++)
++	{
++		bms_free(info[i].rels);
++		list_free(info[i].clauses);
++		bms_free(info[i].clause_idxs);
++	}
++	if (info)
++		pfree(info);
++
++	return s;
++}
+diff --git a/src/backend/statistics/mcv.c b/src/backend/statistics/mcv.c
+index a59391075d8..9571cd8aa8b 100644
+--- a/src/backend/statistics/mcv.c
++++ b/src/backend/statistics/mcv.c
+@@ -15,11 +15,15 @@
+ #include "postgres.h"
+ 
+ #include "access/htup_details.h"
++#include "catalog/pg_statistic.h"
+ #include "catalog/pg_statistic_ext.h"
+ #include "catalog/pg_statistic_ext_data.h"
++#include "common/hashfn.h"
+ #include "fmgr.h"
+ #include "funcapi.h"
+ #include "nodes/nodeFuncs.h"
++#include "optimizer/optimizer.h"
++#include "port/pg_bitutils.h"
+ #include "statistics/extended_stats_internal.h"
+ #include "statistics/statistics.h"
+ #include "utils/array.h"
+@@ -2340,3 +2344,577 @@ error:
+ 	statext_mcv_free(mcvlist);
+ 	return (Datum) 0;
+ }
++
++/*
++ * Join estimation using MCV lists.
++ *
++ * We combine the extended MCVs on both sides of the join, the same way
++ * eqjoinsel_inner combines two per-column MCVs.  Restrictions on the base relations covered by an extended
++ * MCV are considered too, so we estimate the conditional probability
++ *
++ *	P(join clauses | baserel restrictions on either side)
++ *
++ * All frequencies of a side are relative to the rows satisfying its baserel
++ * restrictions.
++ *
++ * The join clauses may cover just a subset of the MCV dimensions (say MCV on
++ * (a,b,c) and join clauses on (a,b)), so we first group the MCV items by the
++ * distinct values of the join keys, summing their frequencies.  The groups
++ * then play the role of the values of a per-column MCV.  Unlike there, the
++ * join key values of the groups may also appear in the data not covered by
++ * the MCV (with other values in "c").  So eqjoinsel_inner's assumption that
++ * the distinct values outside the MCV are (nd - nvalues) only holds when the
++ * join keys cover all the MCV dimensions; otherwise we use nd, which tends to
++ * underestimate a bit, but less than the other way around overestimates.
++ */
++
++/*
++ * The join clauses between two sides of the join.
++ */
++typedef struct McvJoinClauses
++{
++	int			nclauses;
++	OpExpr	  **opexprs;		/* the clauses */
++	FmgrInfo   *eqprocs;		/* equality operator functions */
++	bool	   *reverse;		/* side 1 is the operator's right argument */
++} McvJoinClauses;
++
++/*
++ * The distinct join key values of one MCV list, with summed frequencies of
++ * the items having them.  Items eliminated by baserel restrictions or with a
++ * NULL join key (which never matches) are not included.
++ */
++typedef struct McvJoinKeys
++{
++	int			ngroups;
++	int			nkeys;
++	Datum	   *values;			/* ngroups x nkeys join key values */
++	double	   *freqs;			/* summed item frequencies */
++	double		mcvfreq;		/* sum of all item frequencies */
++	double		nullfreq;		/* items with a NULL join key */
++	double		survfreq;		/* items satisfying the restrictions */
++	bool		exact;			/* the keys cover all MCV dimensions */
++} McvJoinKeys;
++
++/*
++ * Summary of one side of the join, relative to the restricted relation.
++ */
++typedef struct McvJoinSide
++{
++	double		csel;			/* selectivity of the baserel restrictions */
++	double		matchfreq;		/* MCV groups matching the other side */
++	double		unmatchfreq;	/* other MCV groups */
++	double		otherfreq;		/* non-NULL keys not covered by the MCV */
++	double		nd;				/* number of distinct join keys */
++	int			nvalues;		/* number of MCV groups */
++	bool		exact;			/* MCV keys don't appear in other data */
++} McvJoinSide;
++
++static void
++mcv_join_clauses_init(McvJoinClauses *jc, int nclauses)
++{
++	jc->nclauses = 0;
++	jc->opexprs = palloc_array(OpExpr *, nclauses);
++	jc->eqprocs = palloc_array(FmgrInfo, nclauses);
++	jc->reverse = palloc_array(bool, nclauses);
++}
++
++static void
++mcv_join_clause_add(McvJoinClauses *jc, OpExpr *opexpr, bool reverse)
++{
++	int			idx = jc->nclauses++;
++
++	jc->opexprs[idx] = opexpr;
++	fmgr_info(get_opcode(opexpr->opno), &jc->eqprocs[idx]);
++	jc->reverse[idx] = reverse;
++}
++
++static void
++mcv_join_clauses_free(McvJoinClauses *jc)
++{
++	pfree(jc->opexprs);
++	pfree(jc->eqprocs);
++	pfree(jc->reverse);
++}
++
++/*
++ * Group the items of an extended MCV list by their join keys.
++ *
++ * indexes[] are the MCV dimensions of the join keys, collations[] the
++ * collations to compare them with, cmatches (or NULL) marks the items
++ * satisfying the baserel restrictions.  Items with equal keys are combined
++ * using the default hash and equality of the key types; if a type lacks
++ * them, each item forms its own group, which is correct but slower.  (If the
++ * join operator disagrees with the default equality, the groups only affect
++ * the counts of distinct values used for the data outside the MCV.)
++ */
++static void
++mcv_join_keys_from_mcv(McvJoinKeys *keys, MCVList *mcv, int *indexes,
++					   Oid *collations, int nkeys, bool *cmatches)
++{
++	TypeCacheEntry **typentries = palloc_array(TypeCacheEntry *, nkeys);
++	bool		can_group = true;
++	uint32		nbuckets = pg_nextpower2_32(Max(mcv->nitems, 1));
++	int		   *buckets = NULL;
++	int		   *next = NULL;
++	uint32	   *hashes = NULL;
++
++	keys->ngroups = 0;
++	keys->nkeys = nkeys;
++	keys->values = palloc_array(Datum, mcv->nitems * nkeys);
++	keys->freqs = palloc_array(double, mcv->nitems);
++	keys->mcvfreq = keys->nullfreq = keys->survfreq = 0.0;
++
++	/* do the keys cover all the dimensions? */
++	{
++		Bitmapset  *dims = NULL;
++
++		for (int k = 0; k < nkeys; k++)
++			dims = bms_add_member(dims, indexes[k]);
++		keys->exact = (bms_num_members(dims) == mcv->ndimensions);
++		bms_free(dims);
++	}
++
++	for (int k = 0; k < nkeys; k++)
++	{
++		typentries[k] = lookup_type_cache(mcv->types[indexes[k]],
++										  TYPECACHE_EQ_OPR_FINFO |
++										  TYPECACHE_HASH_PROC_FINFO);
++		if (!OidIsValid(typentries[k]->eq_opr_finfo.fn_oid) ||
++			!OidIsValid(typentries[k]->hash_proc_finfo.fn_oid))
++			can_group = false;
++	}
++
++	if (can_group)
++	{
++		buckets = palloc_array(int, nbuckets);
++		next = palloc_array(int, mcv->nitems);
++		hashes = palloc_array(uint32, mcv->nitems);
++		for (uint32 b = 0; b < nbuckets; b++)
++			buckets[b] = -1;
++	}
++
++	for (int i = 0; i < mcv->nitems; i++)
++	{
++		MCVItem    *item = &mcv->items[i];
++		bool		has_null = false;
++		Datum	   *values;
++		uint32		hash = 0;
++		int			g = -1;
++
++		keys->mcvfreq += item->frequency;
++
++		for (int k = 0; k < nkeys; k++)
++			has_null |= item->isnull[indexes[k]];
++
++		if (has_null)
++			keys->nullfreq += item->frequency;
++
++		if (cmatches != NULL && !cmatches[i])
++			continue;
++
++		keys->survfreq += item->frequency;
++
++		if (has_null)
++			continue;
++
++		/* look for an existing group with the same keys */
++		if (can_group)
++		{
++			for (int k = 0; k < nkeys; k++)
++				hash = hash_combine(hash,
++									DatumGetUInt32(FunctionCall1Coll(&typentries[k]->hash_proc_finfo,
++																	 collations[k],
++																	 item->values[indexes[k]])));
++
++			for (g = buckets[hash & (nbuckets - 1)]; g >= 0; g = next[g])
++			{
++				bool		equal = (hashes[g] == hash);
++
++				for (int k = 0; k < nkeys && equal; k++)
++					equal = DatumGetBool(FunctionCall2Coll(&typentries[k]->eq_opr_finfo,
++														   collations[k],
++														   keys->values[g * nkeys + k],
++														   item->values[indexes[k]]));
++				if (equal)
++					break;
++			}
++		}
++
++		if (g >= 0)
++		{
++			keys->freqs[g] += item->frequency;
++			continue;
++		}
++
++		/* start a new group */
++		g = keys->ngroups++;
++		values = &keys->values[g * nkeys];
++		for (int k = 0; k < nkeys; k++)
++			values[k] = item->values[indexes[k]];
++		keys->freqs[g] = item->frequency;
++
++		if (can_group)
++		{
++			hashes[g] = hash;
++			next[g] = buckets[hash & (nbuckets - 1)];
++			buckets[hash & (nbuckets - 1)] = g;
++		}
++	}
++
++	pfree(typentries);
++	if (can_group)
++	{
++		pfree(buckets);
++		pfree(next);
++		pfree(hashes);
++	}
++}
++
++static void
++mcv_join_keys_free(McvJoinKeys *keys, bool free_values)
++{
++	if (free_values)
++		pfree(keys->values);
++	pfree(keys->freqs);
++}
++
++static inline bool
++mcv_join_keys_match(McvJoinClauses *jc, Datum *v1, Datum *v2)
++{
++	for (int k = 0; k < jc->nclauses; k++)
++	{
++		Oid			collid = jc->opexprs[k]->inputcollid;
++		Datum		result;
++
++		/* keep the operator's argument order */
++		if (jc->reverse[k])
++			result = FunctionCall2Coll(&jc->eqprocs[k], collid, v2[k], v1[k]);
++		else
++			result = FunctionCall2Coll(&jc->eqprocs[k], collid, v1[k], v2[k]);
++
++		if (!DatumGetBool(result))
++			return false;
++	}
++
++	return true;
++}
++
++/*
++ * mcv_join_match
++ *		Find matching groups of two MCV lists, set the match flags, and return
++ *		the sum of frequency products of the matching pairs.  *nmatches is set
++ *		to the number of matching pairs.
++ */
++static double
++mcv_join_match(McvJoinClauses *jc, McvJoinKeys *keys1, McvJoinKeys *keys2,
++			   bool *matches1, bool *matches2, int *nmatches)
++{
++	double		s = 0.0;
++
++	*nmatches = 0;
++
++	for (int i = 0; i < keys1->ngroups; i++)
++	{
++		Datum	   *v1 = &keys1->values[i * keys1->nkeys];
++
++		for (int j = 0; j < keys2->ngroups; j++)
++		{
++			if (!mcv_join_keys_match(jc, v1,
++									 &keys2->values[j * keys2->nkeys]))
++				continue;
++
++			matches1[i] = matches2[j] = true;
++			s += keys1->freqs[i] * keys2->freqs[j];
++			(*nmatches)++;
++		}
++	}
++
++	return s;
++}
++
++/*
++ * mcv_join_side
++ *		Summarize one side of the join, relative to the restricted relation.
++ *
++ * csel is the estimated selectivity of the baserel restrictions (1.0 if
++ * none), nullfrac the fraction of rows with a NULL join key, nd the number of
++ * distinct join keys in the restricted relation.
++ */
++static void
++mcv_join_side(McvJoinSide *side, McvJoinKeys *keys, bool *matches,
++			  double csel, double nullfrac, double nd)
++{
++	double		matched = 0.0,
++				unmatched = 0.0,
++				nonmcv,
++				nonmcv_nulls;
++
++	for (int g = 0; g < keys->ngroups; g++)
++	{
++		if (matches[g])
++			matched += keys->freqs[g];
++		else
++			unmatched += keys->freqs[g];
++	}
++
++	/* the surviving MCV items can't be more than the restricted relation */
++	csel = Max(csel, keys->survfreq);
++	csel = Max(csel, 1.0e-10);
++
++	/*
++	 * The data not covered by the MCV, and the NULLs in it.  NULL keys in the
++	 * MCV items are already accounted for.
++	 */
++	nonmcv = 1.0 - keys->mcvfreq;
++	if (nonmcv < 1.0e-10)		/* the MCV covers everything (rounding) */
++		nonmcv = 0.0;
++	nonmcv_nulls = Min(Max(nullfrac - keys->nullfreq, 0.0), nonmcv);
++
++	side->csel = csel;
++	side->matchfreq = matched / csel;
++	side->unmatchfreq = unmatched / csel;
++	if (nonmcv > 0.0)
++		side->otherfreq = (Max(csel - keys->survfreq, 0.0) / csel) *
++			(nonmcv - nonmcv_nulls) / nonmcv;
++	else
++		side->otherfreq = 0.0;
++	side->nd = Max(nd, 1.0);
++	side->nvalues = keys->ngroups;
++	side->exact = keys->exact;
++
++	CLAMP_PROBABILITY(side->matchfreq);
++	CLAMP_PROBABILITY(side->unmatchfreq);
++	CLAMP_PROBABILITY(side->otherfreq);
++}
++
++/*
++ * One term of the eqjoinsel_inner formula: the frequency product spread over
++ * the distinct values of the other side not accounted for otherwise.
++ */
++static inline double
++mcv_join_term(double freqprod, double nd, int nknown)
++{
++	if (nd <= nknown)
++		return 0.0;
++
++	return freqprod / (nd - nknown);
++}
++
++/*
++ * mcv_join_selectivity
++ *		Combine the matching MCV groups and the two side summaries, the same
++ *		way as eqjoinsel_inner.
++ *
++ * matchprod is the sum of frequency products of matching groups, relative to
++ * the unrestricted relations, nmatches the number of matching pairs.
++ */
++static Selectivity
++mcv_join_selectivity(double matchprod, int nmatches,
++					 McvJoinSide *side1, McvJoinSide *side2)
++{
++	double		totalsel1,
++				totalsel2;
++	Selectivity s;
++
++	matchprod /= (side1->csel * side2->csel);
++
++	totalsel1 = matchprod;
++	totalsel1 += mcv_join_term(side1->unmatchfreq * side2->otherfreq,
++							   side2->nd, side2->exact ? side2->nvalues : 0);
++	totalsel1 += mcv_join_term(side1->otherfreq *
++							   (side2->otherfreq + side2->unmatchfreq),
++							   side2->nd, side2->exact ? nmatches : 0);
++
++	totalsel2 = matchprod;
++	totalsel2 += mcv_join_term(side2->unmatchfreq * side1->otherfreq,
++							   side1->nd, side1->exact ? side1->nvalues : 0);
++	totalsel2 += mcv_join_term(side2->otherfreq *
++							   (side1->otherfreq + side1->unmatchfreq),
++							   side1->nd, side1->exact ? nmatches : 0);
++
++	s = Min(totalsel1, totalsel2);
++	CLAMP_PROBABILITY(s);
++
++	return s;
++}
++
++/*
++ * Fraction of rows with a NULL in any of the join keys.  NULLs in correlated
++ * columns tend to appear in the same rows, so take the largest fraction
++ * rather than assuming independence.
++ */
++static double
++mcv_join_nullfrac(PlannerInfo *root, List *exprs)
++{
++	double		nullfrac = 0.0;
++	ListCell   *lc;
++
++	foreach(lc, exprs)
++	{
++		VariableStatData vardata;
++
++		examine_variable(root, (Node *) lfirst(lc), 0, &vardata);
++		if (HeapTupleIsValid(vardata.statsTuple))
++		{
++			Form_pg_statistic stats;
++
++			stats = (Form_pg_statistic) GETSTRUCT(vardata.statsTuple);
++			nullfrac = Max(nullfrac, stats->stanullfrac);
++		}
++		ReleaseVariableStats(vardata);
++	}
++
++	return nullfrac;
++}
++
++/*
++ * The MCV list of a statistics object, the items satisfying the baserel
++ * restrictions covered by it, and the selectivity of the restrictions.
++ */
++typedef struct McvJoinData
++{
++	MCVList    *mcv;
++	bool	   *cmatches;		/* NULL if no restrictions */
++	double		csel;
++} McvJoinData;
++
++static void
++mcv_join_load(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
++			  List *conditions, McvJoinData *data)
++{
++	data->mcv = statext_mcv_load(stat->statOid, stat->inherit);
++	data->cmatches = NULL;
++	data->csel = 1.0;
++
++	if (conditions != NIL)
++	{
++		data->cmatches = mcv_get_match_bitmap(root, conditions,
++											  stat->keys, stat->exprs,
++											  data->mcv, false);
++		data->csel = clauselist_selectivity(root, conditions, rel->relid,
++											JOIN_INNER, NULL);
++	}
++}
++
++static void
++mcv_join_unload(McvJoinData *data)
++{
++	/* a deserialized MCV list is a single allocation */
++	pfree(data->mcv);
++	if (data->cmatches)
++		pfree(data->cmatches);
++}
++
++/*
++ * mcv_combine_extended
++ *		Calculate join selectivity by combining two extended MCV lists.
++ *
++ * The statistics objects cover all the join clauses, conditions1 and
++ * conditions2 are the baserel restrictions covered by them.
++ */
++Selectivity
++mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
++					 StatisticExtInfo *stat1, StatisticExtInfo *stat2,
++					 List *conditions1, List *conditions2, List *clauses)
++{
++	int			nclauses = list_length(clauses);
++	McvJoinData data1;
++	McvJoinData data2;
++	int		   *indexes1 = palloc_array(int, nclauses);
++	int		   *indexes2 = palloc_array(int, nclauses);
++	Oid		   *collations = palloc_array(Oid, nclauses);
++	List	   *exprs1 = NIL,
++			   *exprs2 = NIL;
++	bool	   *matches1,
++			   *matches2;
++	McvJoinClauses jc;
++	McvJoinKeys keys1,
++				keys2;
++	McvJoinSide side1,
++				side2;
++	double		matchprod;
++	int			nmatches;
++	Selectivity s;
++	ListCell   *lc;
++
++	mcv_join_load(root, rel1, stat1, conditions1, &data1);
++	mcv_join_load(root, rel2, stat2, conditions2, &data2);
++
++	mcv_join_clauses_init(&jc, nclauses);
++
++	/* match each join clause to a dimension of both MCV lists */
++	foreach(lc, clauses)
++	{
++		OpExpr	   *opexpr = lfirst_node(OpExpr, lc);
++		int			idx = foreach_current_index(lc);
++		Node	   *arg1 = linitial(opexpr->args);
++		Node	   *arg2 = lsecond(opexpr->args);
++		bool		reverse;
++
++		/* the clause may be either (rel1 op rel2) or (rel2 op rel1) */
++		reverse = (statext_join_arg_relid(root, arg1) != rel1->relid);
++		if (reverse)
++		{
++			Node	   *tmp = arg1;
++
++			arg1 = arg2;
++			arg2 = tmp;
++		}
++
++		Assert(statext_join_arg_relid(root, arg1) == rel1->relid);
++		Assert(statext_join_arg_relid(root, arg2) == rel2->relid);
++
++		arg1 = statext_join_arg_expr(root, arg1);
++		arg2 = statext_join_arg_expr(root, arg2);
++
++		mcv_join_clause_add(&jc, opexpr, reverse);
++		collations[idx] = opexpr->inputcollid;
++
++		indexes1[idx] = mcv_match_expression(arg1, stat1->keys, stat1->exprs,
++											 NULL);
++		indexes2[idx] = mcv_match_expression(arg2, stat2->keys, stat2->exprs,
++											 NULL);
++
++		Assert(indexes1[idx] >= 0 && indexes1[idx] < data1.mcv->ndimensions);
++		Assert(indexes2[idx] >= 0 && indexes2[idx] < data2.mcv->ndimensions);
++
++		exprs1 = lappend(exprs1, arg1);
++		exprs2 = lappend(exprs2, arg2);
++	}
++
++	mcv_join_keys_from_mcv(&keys1, data1.mcv, indexes1, collations,
++						   nclauses, data1.cmatches);
++	mcv_join_keys_from_mcv(&keys2, data2.mcv, indexes2, collations,
++						   nclauses, data2.cmatches);
++
++	matches1 = palloc0_array(bool, Max(keys1.ngroups, 1));
++	matches2 = palloc0_array(bool, Max(keys2.ngroups, 1));
++
++	matchprod = mcv_join_match(&jc, &keys1, &keys2, matches1, matches2,
++							   &nmatches);
++
++	mcv_join_side(&side1, &keys1, matches1, data1.csel,
++				  mcv_join_nullfrac(root, exprs1),
++				  estimate_num_groups(root, exprs1, rel1->rows, NULL, NULL));
++	mcv_join_side(&side2, &keys2, matches2, data2.csel,
++				  mcv_join_nullfrac(root, exprs2),
++				  estimate_num_groups(root, exprs2, rel2->rows, NULL, NULL));
++
++	s = mcv_join_selectivity(matchprod, nmatches, &side1, &side2);
++
++	mcv_join_keys_free(&keys1, true);
++	mcv_join_keys_free(&keys2, true);
++	mcv_join_clauses_free(&jc);
++	pfree(matches1);
++	pfree(matches2);
++	pfree(indexes1);
++	pfree(indexes2);
++	pfree(collations);
++	list_free(exprs1);
++	list_free(exprs2);
++	mcv_join_unload(&data1);
++	mcv_join_unload(&data2);
++
++	return s;
++}
+diff --git a/src/backend/utils/misc/guc_parameters.dat b/src/backend/utils/misc/guc_parameters.dat
+index 3eb14612a17..691b8dab12f 100644
+--- a/src/backend/utils/misc/guc_parameters.dat
++++ b/src/backend/utils/misc/guc_parameters.dat
+@@ -955,6 +955,13 @@
+   boot_val => 'true',
+ },
+ 
++{ name => 'enable_join_extended_stats', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
++  short_desc => 'Enables the planner\'s use of extended statistics to estimate joins.',
++  flags => 'GUC_EXPLAIN',
++  variable => 'enable_join_extended_stats',
++  boot_val => 'true',
++},
++
+ { name => 'enable_material', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+   short_desc => 'Enables the planner\'s use of materialization.',
+   flags => 'GUC_EXPLAIN',
+diff --git a/src/backend/utils/misc/guc_tables.c b/src/backend/utils/misc/guc_tables.c
+index a05fc356fc3..5961dc15980 100644
+--- a/src/backend/utils/misc/guc_tables.c
++++ b/src/backend/utils/misc/guc_tables.c
+@@ -78,6 +78,7 @@
+ #include "replication/slot.h"
+ #include "replication/slotsync.h"
+ #include "replication/syncrep.h"
++#include "statistics/statistics.h"
+ #include "storage/aio.h"
+ #include "storage/bufmgr.h"
+ #include "storage/bufpage.h"
+diff --git a/src/backend/utils/misc/postgresql.conf.sample b/src/backend/utils/misc/postgresql.conf.sample
+index b492b3af06c..b58296d318c 100644
+--- a/src/backend/utils/misc/postgresql.conf.sample
++++ b/src/backend/utils/misc/postgresql.conf.sample
+@@ -436,6 +436,7 @@
+ #enable_incremental_sort = on
+ #enable_indexscan = on
+ #enable_indexonlyscan = on
++#enable_join_extended_stats = on
+ #enable_material = on
+ #enable_memoize = on
+ #enable_mergejoin = on
+diff --git a/src/include/statistics/extended_stats_internal.h b/src/include/statistics/extended_stats_internal.h
+index 4d7151ab11d..42aebec3f7b 100644
+--- a/src/include/statistics/extended_stats_internal.h
++++ b/src/include/statistics/extended_stats_internal.h
+@@ -141,4 +141,17 @@ extern Selectivity mcv_clause_selectivity_or(PlannerInfo *root,
+ 											 Selectivity *overlap_basesel,
+ 											 Selectivity *totalsel);
+ 
++/* join estimation */
++extern int	statext_join_arg_relid(PlannerInfo *root, Node *expr);
++extern int	statext_join_relids_relid(PlannerInfo *root, Relids relids);
++extern Node *statext_join_arg_expr(PlannerInfo *root, Node *expr);
++extern Selectivity mcv_combine_extended(PlannerInfo *root,
++										RelOptInfo *rel1,
++										RelOptInfo *rel2,
++										StatisticExtInfo *stat1,
++										StatisticExtInfo *stat2,
++										List *conditions1,
++										List *conditions2,
++										List *clauses);
++
+ #endif							/* EXTENDED_STATS_INTERNAL_H */
+diff --git a/src/include/statistics/statistics.h b/src/include/statistics/statistics.h
+index ff0cea4b0c5..535724f4239 100644
+--- a/src/include/statistics/statistics.h
++++ b/src/include/statistics/statistics.h
+@@ -98,6 +98,10 @@ extern MVNDistinct *statext_ndistinct_load(Oid mvoid, bool inh);
+ extern MVDependencies *statext_dependencies_load(Oid mvoid, bool inh);
+ extern MCVList *statext_mcv_load(Oid mvoid, bool inh);
+ 
++/* GUC parameters */
++extern PGDLLIMPORT bool enable_join_extended_stats;
++
++
+ extern void BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
+ 									   int numrows, HeapTuple *rows,
+ 									   int natts, VacAttrStats **vacattrstats);
+@@ -153,4 +157,10 @@ extern bool import_attribute_statistics(Relation rel,
+ extern bool delete_attribute_statistics(Relation rel,
+ 										AttrNumber attnum, bool inherited);
+ 
++extern Selectivity statext_clauselist_join_selectivity(PlannerInfo *root,
++													   List *clauses,
++													   int varRelid,
++													   SpecialJoinInfo *sjinfo,
++													   Bitmapset **estimatedclauses);
++
+ #endif							/* STATISTICS_H */
+diff --git a/src/test/regress/expected/stats_ext.out b/src/test/regress/expected/stats_ext.out
+index decdca0c161..8ff4895eda8 100644
+--- a/src/test/regress/expected/stats_ext.out
++++ b/src/test/regress/expected/stats_ext.out
+@@ -3263,6 +3263,454 @@ SELECT * FROM check_estimated_rows('SELECT * FROM virtual_gen_stats WHERE w = 0'
+ (1 row)
+ 
+ DROP TABLE virtual_gen_stats;
++-- Test join estimates.
++CREATE TABLE join_test_1 (a int, b int, c int);
++CREATE TABLE join_test_2 (a int, b int, c int);
++INSERT INTO join_test_1 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++INSERT INTO join_test_2 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++ANALYZE join_test_1;
++ANALYZE join_test_2;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b))');
++ estimated | actual 
++-----------+--------
++       500 | 100000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++       250 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 0');
++ estimated | actual 
++-----------+--------
++         1 |      0
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c < 3');
++ estimated | actual 
++-----------+--------
++        75 |  30000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c > 5');
++ estimated | actual 
++-----------+--------
++       100 |      0
++(1 row)
++
++-- single join clause, with baserel restrictions
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++      2500 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c < 5');
++ estimated | actual 
++-----------+--------
++      1250 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c > 5');
++ estimated | actual 
++-----------+--------
++      1000 |      0
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++      2500 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++      2500 |  50000
++(1 row)
++
++-- create extended statistics on the join/where columns
++CREATE STATISTICS join_stats_1 ON a, b, c, (a+1), (b+1) FROM join_test_1;
++CREATE STATISTICS join_stats_2 ON a, b, c, (a+1), (b+1) FROM join_test_2;
++ANALYZE join_test_1;
++ANALYZE join_test_2;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b))');
++ estimated | actual 
++-----------+--------
++    100000 | 100000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 0');
++ estimated | actual 
++-----------+--------
++         1 |      0
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c < 3');
++ estimated | actual 
++-----------+--------
++     30000 |  30000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c > 5');
++ estimated | actual 
++-----------+--------
++         1 |      0
++(1 row)
++
++-- single join clause, with baserel restrictions
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c > 5');
++ estimated | actual 
++-----------+--------
++         1 |      0
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++-- try combining with single-column (and single-expression) statistics
++DROP STATISTICS join_stats_2;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     45000 |  50000
++(1 row)
++
++-- no MCV on join_test_2 (on the (a+1) expression)
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++      2500 |  50000
++(1 row)
++
++CREATE STATISTICS join_stats_2 ON (a+1) FROM join_test_2;
++ANALYZE join_test_2;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     45000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++-- system attributes are not supported, fall back to regular estimates
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.ctid = j2.ctid and j1.a = j2.a)');
++ estimated | actual 
++-----------+--------
++       100 |   1000
++(1 row)
++
++-- semi-joins are not supported, fall back to regular estimates
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 where exists (select 1 from join_test_2 j2 where j1.a = j2.a and j1.b = j2.b) and j1.c < 5');
++ estimated | actual 
++-----------+--------
++       500 |    500
++(1 row)
++
++-- statistics with different attnums on each side, and join clauses
++-- referencing the second relation first
++CREATE TABLE join_test_3 (x int, y int, z int, b int, a int, c int);
++INSERT INTO join_test_3 SELECT 0, 0, 0, mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_3 (mcv) ON b, a, c FROM join_test_3;
++CREATE STATISTICS join_stats_2b (mcv) ON a, b, c FROM join_test_2;
++ANALYZE join_test_2, join_test_3;
++SELECT * FROM check_estimated_rows('select * from join_test_2 j2 left join join_test_3 j3 on (j3.a = j2.a and j3.b = j2.b) where j2.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_2 j2 join join_test_3 j3 on (j3.a = j2.a and j3.b = j2.b) where j3.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++-- join clauses between several pairs of relations in one list
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j3.a = j1.a and j3.b = j2.b)');
++ estimated |  actual  
++-----------+----------
++  10000000 | 10000000
++(1 row)
++
++-- the estimate must not depend on which members of the equivalence classes
++-- the join clauses reference
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b) where j1.c < 5');
++ estimated | actual  
++-----------+---------
++   5000000 | 5000000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from join_test_3 j3 join join_test_2 j2 on (j3.a = j2.a) join join_test_1 j1 on (j2.a = j1.a and j3.b = j1.b and j2.b = j1.b) where j1.c < 5');
++ estimated | actual  
++-----------+---------
++   5000000 | 5000000
++(1 row)
++
++-- OR of ANDed join clauses: their selectivity is set before the relation
++-- sizes are known, so extended statistics must stay out of it
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a = j2.a and j1.b = j2.b and j1.c = 1) or (j1.a = j2.b and j1.b = j2.a and j1.c = 2))');
++ estimated | actual 
++-----------+--------
++      1999 |  20000
++(1 row)
++
++-- full join
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 full join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b)');
++ estimated | actual 
++-----------+--------
++    100000 | 100000
++(1 row)
++
++-- genetic query optimizer
++SET geqo_threshold = 2;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b) where j1.c < 5');
++ estimated | actual  
++-----------+---------
++   5000000 | 5000000
++(1 row)
++
++RESET geqo_threshold;
++-- enough MCV groups to match them using a hash table
++CREATE TABLE join_test_14 (a int, b int, c int);
++INSERT INTO join_test_14 SELECT mod(i,150), mod(i,150), mod(i,10) FROM generate_series(1,3000) s(i);
++CREATE STATISTICS join_stats_14 (mcv) ON a, b, c FROM join_test_14;
++ALTER STATISTICS join_stats_14 SET STATISTICS 200;
++ANALYZE join_test_14;
++SELECT * FROM check_estimated_rows('select * from join_test_14 t1 join join_test_14 t2 on (t1.a = t2.a and t1.b = t2.b) where t1.c < 5');
++ estimated | actual 
++-----------+--------
++     30000 |  30000
++(1 row)
++
++DROP TABLE join_test_14;
++-- join estimation using extended statistics can be disabled
++SET enable_join_extended_stats = off;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b) where j1.c < 5');
++ estimated | actual  
++-----------+---------
++     50000 | 5000000
++(1 row)
++
++RESET enable_join_extended_stats;
++-- a single join clause without restrictions is left to per-column statistics
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a)');
++ estimated | actual 
++-----------+--------
++    100000 | 100000
++(1 row)
++
++-- join clause on the nullable side of a lower outer join
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 left join join_test_2 j2 on (j1.a = j2.a) left join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b)');
++ estimated |  actual  
++-----------+----------
++  10000000 | 10000000
++(1 row)
++
++-- the same with expressions
++CREATE STATISTICS join_stats_2c (mcv) ON (a+1), (b+1), c FROM join_test_2;
++ANALYZE join_test_2;
++SELECT * FROM check_estimated_rows('select * from join_test_3 j3 left join join_test_1 j1 on (j3.a = j1.a) left join join_test_2 j2 on (j1.a + 1 = j2.a + 1 and j1.b + 1 = j2.b + 1)');
++ estimated |  actual  
++-----------+----------
++  10000000 | 10000000
++(1 row)
++
++-- cross-type join operators
++CREATE TABLE join_test_7 (a bigint, b bigint, c int);
++INSERT INTO join_test_7 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_7 (mcv) ON a, b, c FROM join_test_7;
++ANALYZE join_test_7;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_7 j7 on (j1.a = j7.a and j1.b = j7.b) where j7.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++-- statistics must match the inheritance flag of the relation
++CREATE TABLE join_test_8 (a int, b int, c int);
++INSERT INTO join_test_8 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_8 (mcv) ON a, b, c FROM join_test_8;
++ANALYZE join_test_8;
++CREATE TABLE join_test_8c () INHERITS (join_test_8);
++SELECT * FROM check_estimated_rows('select * from join_test_8 j8 join join_test_1 j1 on (j8.a = j1.a and j8.b = j1.b) where j8.c < 5');
++ estimated | actual 
++-----------+--------
++        30 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from only join_test_8 j8 join join_test_1 j1 on (j8.a = j1.a and j8.b = j1.b) where j8.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++CREATE TABLE join_test_9 (a int, b int, c int) PARTITION BY RANGE (c);
++CREATE TABLE join_test_9_1 PARTITION OF join_test_9 FOR VALUES FROM (0) TO (5);
++CREATE TABLE join_test_9_2 PARTITION OF join_test_9 FOR VALUES FROM (5) TO (10);
++INSERT INTO join_test_9 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_9 (mcv) ON a, b, c FROM join_test_9;
++ANALYZE join_test_9;
++SELECT * FROM check_estimated_rows('select * from join_test_9 j9 join join_test_1 j1 on (j9.a = j1.a and j9.b = j1.b) where j9.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++SELECT * FROM check_estimated_rows('select * from only join_test_9 j9 join join_test_1 j1 on (j9.a = j1.a and j9.b = j1.b)');
++ estimated | actual 
++-----------+--------
++         0 |      0
++(1 row)
++
++-- NULLs in the join keys, and data not covered by the MCV
++CREATE TABLE join_test_10 (a int, b int, c int);
++INSERT INTO join_test_10 SELECT NULL, NULL, mod(i,10) FROM generate_series(1,900) s(i);
++INSERT INTO join_test_10 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,100) s(i);
++CREATE STATISTICS join_stats_10 (mcv) ON a, b, c FROM join_test_10;
++CREATE TABLE join_test_11 (a int, b int, c int);
++INSERT INTO join_test_11 SELECT mod(i,5), mod(i,5), mod(i,5) FROM generate_series(1,500) s(i);
++INSERT INTO join_test_11 SELECT 1000 + i, 1000 + i, mod(i,5) FROM generate_series(1,500) s(i);
++CREATE STATISTICS join_stats_11 (mcv) ON a, b, c FROM join_test_11;
++ANALYZE join_test_10, join_test_11;
++SELECT * FROM check_estimated_rows('select * from join_test_10 j10 join join_test_11 j11 on (j10.a = j11.a and j10.b = j11.b)');
++ estimated | actual 
++-----------+--------
++      5040 |   5000
++(1 row)
++
++-- join keys of a container type with a non-hashable element type
++CREATE TABLE join_test_12 (a bit(8)[], b int, c int);
++INSERT INTO join_test_12 SELECT array[mod(i,15)::bit(8)], mod(i,15), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_12 (mcv) ON a, b, c FROM join_test_12;
++ANALYZE join_test_12;
++SELECT * FROM check_estimated_rows('select * from join_test_12 t1 join join_test_12 t2 on (t1.a = t2.a and t1.b = t2.b) where t1.c < 5');
++ estimated | actual 
++-----------+--------
++     33335 |  33335
++(1 row)
++
++-- partitionwise joins use the statistics of the partitions
++CREATE TABLE join_test_13 (a int, b int, c int) PARTITION BY HASH (a);
++CREATE TABLE join_test_13_1 PARTITION OF join_test_13 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
++CREATE TABLE join_test_13_2 PARTITION OF join_test_13 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
++INSERT INTO join_test_13 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_13 (mcv) ON a, b, c FROM join_test_13;
++CREATE STATISTICS join_stats_13_1 (mcv) ON a, b, c FROM join_test_13_1;
++CREATE STATISTICS join_stats_13_2 (mcv) ON a, b, c FROM join_test_13_2;
++ANALYZE join_test_13;
++SET enable_partitionwise_join = on;
++SET enable_hashjoin = off;
++SET enable_mergejoin = off;
++SET max_parallel_workers_per_gather = 0;
++EXPLAIN (COSTS OFF) SELECT * FROM join_test_13 t1 JOIN join_test_13 t2 ON (t1.a = t2.a AND t1.b = t2.b) WHERE t1.c < 5;
++                           QUERY PLAN                           
++----------------------------------------------------------------
++ Append
++   ->  Nested Loop
++         Join Filter: ((t1_1.a = t2_1.a) AND (t1_1.b = t2_1.b))
++         ->  Seq Scan on join_test_13_1 t1_1
++               Filter: (c < 5)
++         ->  Materialize
++               ->  Seq Scan on join_test_13_1 t2_1
++   ->  Nested Loop
++         Join Filter: ((t1_2.a = t2_2.a) AND (t1_2.b = t2_2.b))
++         ->  Seq Scan on join_test_13_2 t2_2
++         ->  Materialize
++               ->  Seq Scan on join_test_13_2 t1_2
++                     Filter: (c < 5)
++(13 rows)
++
++SELECT * FROM check_estimated_rows('select * from join_test_13 t1 join join_test_13 t2 on (t1.a = t2.a and t1.b = t2.b) where t1.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++RESET enable_partitionwise_join;
++RESET enable_hashjoin;
++RESET enable_mergejoin;
++RESET max_parallel_workers_per_gather;
++DROP TABLE join_test_1;
++DROP TABLE join_test_2;
++DROP TABLE join_test_3;
++DROP TABLE join_test_7;
++DROP TABLE join_test_8 CASCADE;
++NOTICE:  drop cascades to table join_test_8c
++DROP TABLE join_test_9;
++DROP TABLE join_test_10;
++DROP TABLE join_test_11;
++DROP TABLE join_test_12;
++DROP TABLE join_test_13;
++-- join clauses on collatable types
++CREATE TABLE join_test_4 (a text, b text, c int);
++CREATE TABLE join_test_5 (a text, b text, c int);
++INSERT INTO join_test_4 SELECT mod(i,10)::text, mod(i,10)::text, mod(i,10) FROM generate_series(1,1000) s(i);
++INSERT INTO join_test_5 SELECT mod(i,10)::text, mod(i,10)::text, mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_4 (mcv) ON a, b, c FROM join_test_4;
++CREATE STATISTICS join_stats_5 (mcv) ON a, b, c FROM join_test_5;
++ANALYZE join_test_4, join_test_5;
++SELECT * FROM check_estimated_rows('select * from join_test_4 j4 join join_test_5 j5 on (j4.a = j5.a and j4.b = j5.b) where j4.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++-- extended MCV on one side, per-column MCV on the other
++DROP STATISTICS join_stats_5;
++SELECT * FROM check_estimated_rows('select * from join_test_4 j4 join join_test_5 j5 on (j4.a = j5.a) where j4.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++-- binary-compatible join keys (varchar vs. text)
++CREATE TABLE join_test_6 (a varchar, b varchar, c int);
++INSERT INTO join_test_6 SELECT mod(i,10)::text, mod(i,10)::text, mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_6 (mcv) ON a, b, c FROM join_test_6;
++ANALYZE join_test_6;
++SELECT * FROM check_estimated_rows('select * from join_test_4 j4 join join_test_6 j6 on (j4.a = j6.a and j4.b = j6.b) where j6.c < 5');
++ estimated | actual 
++-----------+--------
++     50000 |  50000
++(1 row)
++
++DROP TABLE join_test_4;
++DROP TABLE join_test_5;
++DROP TABLE join_test_6;
+ -- Permission tests. Users should not be able to see specific data values in
+ -- the extended statistics, if they lack permission to see those values in
+ -- the underlying table.
+@@ -3503,6 +3951,43 @@ SELECT * FROM tststats.priv_test_tbl t
+ (0 rows)
+ 
+ DELETE FROM tststats.priv_test_tbl WHERE a <<< 0 AND b <<< 0; -- Should not leak
++-- Join estimates must not leak MCV values through a leaky operator either
++CREATE FUNCTION op_leak_eq(int, int) RETURNS bool
++    AS 'BEGIN RAISE NOTICE ''op_leak_eq => %, %'', $1, $2; RETURN $1 = $2; END'
++    LANGUAGE plpgsql;
++CREATE OPERATOR === (procedure = op_leak_eq, leftarg = int, rightarg = int,
++                     join = eqjoinsel);
++CREATE TABLE priv_test_join (a int, b int);
++INSERT INTO priv_test_join SELECT mod(i,5), mod(i,10) FROM generate_series(1,100) s(i);
++CREATE STATISTICS (mcv) ON a, b FROM priv_test_join;
++ANALYZE priv_test_join;
++EXPLAIN (COSTS OFF) SELECT * FROM tststats.priv_test_tbl t
++  JOIN priv_test_join j ON t.a === j.a AND t.b === j.b; -- Should not leak
++                    QUERY PLAN                    
++--------------------------------------------------
++ Nested Loop
++   Join Filter: ((t.a === j.a) AND (t.b === j.b))
++   ->  Seq Scan on priv_test_join j
++   ->  Materialize
++         ->  Seq Scan on priv_test_tbl t
++               Filter: ((2 * a) < 0)
++(6 rows)
++
++EXPLAIN (COSTS OFF) SELECT * FROM tststats.priv_test_tbl t
++  JOIN priv_test_join j ON t.a === j.a; -- Should not leak
++               QUERY PLAN                
++-----------------------------------------
++ Nested Loop
++   Join Filter: (t.a === j.a)
++   ->  Seq Scan on priv_test_join j
++   ->  Materialize
++         ->  Seq Scan on priv_test_tbl t
++               Filter: ((2 * a) < 0)
++(6 rows)
++
++DROP TABLE priv_test_join;
++DROP OPERATOR === (int, int);
++DROP FUNCTION op_leak_eq(int, int);
+ -- Create plain inheritance parent table with no access permissions
+ RESET SESSION AUTHORIZATION;
+ CREATE TABLE tststats.priv_test_parent_tbl (a int, b int);
+diff --git a/src/test/regress/expected/sysviews.out b/src/test/regress/expected/sysviews.out
+index f2bb803d1d5..9cf44f248da 100644
+--- a/src/test/regress/expected/sysviews.out
++++ b/src/test/regress/expected/sysviews.out
+@@ -168,6 +168,7 @@ select name, setting from pg_settings where name like 'enable%';
+  enable_incremental_sort        | on
+  enable_indexonlyscan           | on
+  enable_indexscan               | on
++ enable_join_extended_stats     | on
+  enable_material                | on
+  enable_memoize                 | on
+  enable_mergejoin               | on
+@@ -182,7 +183,7 @@ select name, setting from pg_settings where name like 'enable%';
+  enable_seqscan                 | on
+  enable_sort                    | on
+  enable_tidscan                 | on
+-(27 rows)
++(28 rows)
+ 
+ -- There are always wait event descriptions for various types.  InjectionPoint
+ -- may be present or absent, depending on history since last postmaster start.
+diff --git a/src/test/regress/sql/stats_ext.sql b/src/test/regress/sql/stats_ext.sql
+index c4771535f2c..79a73e2f615 100644
+--- a/src/test/regress/sql/stats_ext.sql
++++ b/src/test/regress/sql/stats_ext.sql
+@@ -1653,6 +1653,228 @@ SELECT * FROM check_estimated_rows('SELECT * FROM virtual_gen_stats WHERE w = 0'
+ 
+ DROP TABLE virtual_gen_stats;
+ 
++-- Test join estimates.
++CREATE TABLE join_test_1 (a int, b int, c int);
++CREATE TABLE join_test_2 (a int, b int, c int);
++
++INSERT INTO join_test_1 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++INSERT INTO join_test_2 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++
++ANALYZE join_test_1;
++ANALYZE join_test_2;
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b))');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 0');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c < 3');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c > 5');
++
++-- single join clause, with baserel restrictions
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c > 5');
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++
++-- create extended statistics on the join/where columns
++CREATE STATISTICS join_stats_1 ON a, b, c, (a+1), (b+1) FROM join_test_1;
++CREATE STATISTICS join_stats_2 ON a, b, c, (a+1), (b+1) FROM join_test_2;
++
++ANALYZE join_test_1;
++ANALYZE join_test_2;
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b))');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 0');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c < 3');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1) and (j1.b = j2.b)) where j1.c < 5 and j2.c > 5');
++
++-- single join clause, with baserel restrictions
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a + 1 = j2.a + 1)) where j1.c < 5 and j2.c > 5');
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++
++-- try combining with single-column (and single-expression) statistics
++DROP STATISTICS join_stats_2;
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++
++-- no MCV on join_test_2 (on the (a+1) expression)
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++
++CREATE STATISTICS join_stats_2 ON (a+1) FROM join_test_2;
++ANALYZE join_test_2;
++
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
++
++-- system attributes are not supported, fall back to regular estimates
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.ctid = j2.ctid and j1.a = j2.a)');
++
++-- semi-joins are not supported, fall back to regular estimates
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 where exists (select 1 from join_test_2 j2 where j1.a = j2.a and j1.b = j2.b) and j1.c < 5');
++
++-- statistics with different attnums on each side, and join clauses
++-- referencing the second relation first
++CREATE TABLE join_test_3 (x int, y int, z int, b int, a int, c int);
++INSERT INTO join_test_3 SELECT 0, 0, 0, mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_3 (mcv) ON b, a, c FROM join_test_3;
++CREATE STATISTICS join_stats_2b (mcv) ON a, b, c FROM join_test_2;
++ANALYZE join_test_2, join_test_3;
++
++SELECT * FROM check_estimated_rows('select * from join_test_2 j2 left join join_test_3 j3 on (j3.a = j2.a and j3.b = j2.b) where j2.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_2 j2 join join_test_3 j3 on (j3.a = j2.a and j3.b = j2.b) where j3.c < 5');
++
++-- join clauses between several pairs of relations in one list
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j3.a = j1.a and j3.b = j2.b)');
++
++-- the estimate must not depend on which members of the equivalence classes
++-- the join clauses reference
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b) where j1.c < 5');
++SELECT * FROM check_estimated_rows('select * from join_test_3 j3 join join_test_2 j2 on (j3.a = j2.a) join join_test_1 j1 on (j2.a = j1.a and j3.b = j1.b and j2.b = j1.b) where j1.c < 5');
++
++-- OR of ANDed join clauses: their selectivity is set before the relation
++-- sizes are known, so extended statistics must stay out of it
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on ((j1.a = j2.a and j1.b = j2.b and j1.c = 1) or (j1.a = j2.b and j1.b = j2.a and j1.c = 2))');
++
++-- full join
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 full join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b)');
++
++-- genetic query optimizer
++SET geqo_threshold = 2;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b) where j1.c < 5');
++RESET geqo_threshold;
++
++-- enough MCV groups to match them using a hash table
++CREATE TABLE join_test_14 (a int, b int, c int);
++INSERT INTO join_test_14 SELECT mod(i,150), mod(i,150), mod(i,10) FROM generate_series(1,3000) s(i);
++CREATE STATISTICS join_stats_14 (mcv) ON a, b, c FROM join_test_14;
++ALTER STATISTICS join_stats_14 SET STATISTICS 200;
++ANALYZE join_test_14;
++SELECT * FROM check_estimated_rows('select * from join_test_14 t1 join join_test_14 t2 on (t1.a = t2.a and t1.b = t2.b) where t1.c < 5');
++DROP TABLE join_test_14;
++
++-- join estimation using extended statistics can be disabled
++SET enable_join_extended_stats = off;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a and j1.b = j2.b) join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b) where j1.c < 5');
++RESET enable_join_extended_stats;
++
++-- a single join clause without restrictions is left to per-column statistics
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a = j2.a)');
++
++-- join clause on the nullable side of a lower outer join
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 left join join_test_2 j2 on (j1.a = j2.a) left join join_test_3 j3 on (j2.a = j3.a and j2.b = j3.b)');
++
++-- the same with expressions
++CREATE STATISTICS join_stats_2c (mcv) ON (a+1), (b+1), c FROM join_test_2;
++ANALYZE join_test_2;
++SELECT * FROM check_estimated_rows('select * from join_test_3 j3 left join join_test_1 j1 on (j3.a = j1.a) left join join_test_2 j2 on (j1.a + 1 = j2.a + 1 and j1.b + 1 = j2.b + 1)');
++
++-- cross-type join operators
++CREATE TABLE join_test_7 (a bigint, b bigint, c int);
++INSERT INTO join_test_7 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_7 (mcv) ON a, b, c FROM join_test_7;
++ANALYZE join_test_7;
++SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_7 j7 on (j1.a = j7.a and j1.b = j7.b) where j7.c < 5');
++
++-- statistics must match the inheritance flag of the relation
++CREATE TABLE join_test_8 (a int, b int, c int);
++INSERT INTO join_test_8 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_8 (mcv) ON a, b, c FROM join_test_8;
++ANALYZE join_test_8;
++CREATE TABLE join_test_8c () INHERITS (join_test_8);
++SELECT * FROM check_estimated_rows('select * from join_test_8 j8 join join_test_1 j1 on (j8.a = j1.a and j8.b = j1.b) where j8.c < 5');
++SELECT * FROM check_estimated_rows('select * from only join_test_8 j8 join join_test_1 j1 on (j8.a = j1.a and j8.b = j1.b) where j8.c < 5');
++
++CREATE TABLE join_test_9 (a int, b int, c int) PARTITION BY RANGE (c);
++CREATE TABLE join_test_9_1 PARTITION OF join_test_9 FOR VALUES FROM (0) TO (5);
++CREATE TABLE join_test_9_2 PARTITION OF join_test_9 FOR VALUES FROM (5) TO (10);
++INSERT INTO join_test_9 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_9 (mcv) ON a, b, c FROM join_test_9;
++ANALYZE join_test_9;
++SELECT * FROM check_estimated_rows('select * from join_test_9 j9 join join_test_1 j1 on (j9.a = j1.a and j9.b = j1.b) where j9.c < 5');
++SELECT * FROM check_estimated_rows('select * from only join_test_9 j9 join join_test_1 j1 on (j9.a = j1.a and j9.b = j1.b)');
++
++-- NULLs in the join keys, and data not covered by the MCV
++CREATE TABLE join_test_10 (a int, b int, c int);
++INSERT INTO join_test_10 SELECT NULL, NULL, mod(i,10) FROM generate_series(1,900) s(i);
++INSERT INTO join_test_10 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,100) s(i);
++CREATE STATISTICS join_stats_10 (mcv) ON a, b, c FROM join_test_10;
++CREATE TABLE join_test_11 (a int, b int, c int);
++INSERT INTO join_test_11 SELECT mod(i,5), mod(i,5), mod(i,5) FROM generate_series(1,500) s(i);
++INSERT INTO join_test_11 SELECT 1000 + i, 1000 + i, mod(i,5) FROM generate_series(1,500) s(i);
++CREATE STATISTICS join_stats_11 (mcv) ON a, b, c FROM join_test_11;
++ANALYZE join_test_10, join_test_11;
++SELECT * FROM check_estimated_rows('select * from join_test_10 j10 join join_test_11 j11 on (j10.a = j11.a and j10.b = j11.b)');
++
++-- join keys of a container type with a non-hashable element type
++CREATE TABLE join_test_12 (a bit(8)[], b int, c int);
++INSERT INTO join_test_12 SELECT array[mod(i,15)::bit(8)], mod(i,15), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_12 (mcv) ON a, b, c FROM join_test_12;
++ANALYZE join_test_12;
++SELECT * FROM check_estimated_rows('select * from join_test_12 t1 join join_test_12 t2 on (t1.a = t2.a and t1.b = t2.b) where t1.c < 5');
++
++-- partitionwise joins use the statistics of the partitions
++CREATE TABLE join_test_13 (a int, b int, c int) PARTITION BY HASH (a);
++CREATE TABLE join_test_13_1 PARTITION OF join_test_13 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
++CREATE TABLE join_test_13_2 PARTITION OF join_test_13 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
++INSERT INTO join_test_13 SELECT mod(i,10), mod(i,10), mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_13 (mcv) ON a, b, c FROM join_test_13;
++CREATE STATISTICS join_stats_13_1 (mcv) ON a, b, c FROM join_test_13_1;
++CREATE STATISTICS join_stats_13_2 (mcv) ON a, b, c FROM join_test_13_2;
++ANALYZE join_test_13;
++SET enable_partitionwise_join = on;
++SET enable_hashjoin = off;
++SET enable_mergejoin = off;
++SET max_parallel_workers_per_gather = 0;
++EXPLAIN (COSTS OFF) SELECT * FROM join_test_13 t1 JOIN join_test_13 t2 ON (t1.a = t2.a AND t1.b = t2.b) WHERE t1.c < 5;
++SELECT * FROM check_estimated_rows('select * from join_test_13 t1 join join_test_13 t2 on (t1.a = t2.a and t1.b = t2.b) where t1.c < 5');
++RESET enable_partitionwise_join;
++RESET enable_hashjoin;
++RESET enable_mergejoin;
++RESET max_parallel_workers_per_gather;
++
++DROP TABLE join_test_1;
++DROP TABLE join_test_2;
++DROP TABLE join_test_3;
++DROP TABLE join_test_7;
++DROP TABLE join_test_8 CASCADE;
++DROP TABLE join_test_9;
++DROP TABLE join_test_10;
++DROP TABLE join_test_11;
++DROP TABLE join_test_12;
++DROP TABLE join_test_13;
++
++-- join clauses on collatable types
++CREATE TABLE join_test_4 (a text, b text, c int);
++CREATE TABLE join_test_5 (a text, b text, c int);
++INSERT INTO join_test_4 SELECT mod(i,10)::text, mod(i,10)::text, mod(i,10) FROM generate_series(1,1000) s(i);
++INSERT INTO join_test_5 SELECT mod(i,10)::text, mod(i,10)::text, mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_4 (mcv) ON a, b, c FROM join_test_4;
++CREATE STATISTICS join_stats_5 (mcv) ON a, b, c FROM join_test_5;
++ANALYZE join_test_4, join_test_5;
++
++SELECT * FROM check_estimated_rows('select * from join_test_4 j4 join join_test_5 j5 on (j4.a = j5.a and j4.b = j5.b) where j4.c < 5');
++
++-- extended MCV on one side, per-column MCV on the other
++DROP STATISTICS join_stats_5;
++SELECT * FROM check_estimated_rows('select * from join_test_4 j4 join join_test_5 j5 on (j4.a = j5.a) where j4.c < 5');
++
++-- binary-compatible join keys (varchar vs. text)
++CREATE TABLE join_test_6 (a varchar, b varchar, c int);
++INSERT INTO join_test_6 SELECT mod(i,10)::text, mod(i,10)::text, mod(i,10) FROM generate_series(1,1000) s(i);
++CREATE STATISTICS join_stats_6 (mcv) ON a, b, c FROM join_test_6;
++ANALYZE join_test_6;
++SELECT * FROM check_estimated_rows('select * from join_test_4 j4 join join_test_6 j6 on (j4.a = j6.a and j4.b = j6.b) where j6.c < 5');
++
++DROP TABLE join_test_4;
++DROP TABLE join_test_5;
++DROP TABLE join_test_6;
++
+ -- Permission tests. Users should not be able to see specific data values in
+ -- the extended statistics, if they lack permission to see those values in
+ -- the underlying table.
+@@ -1778,6 +2000,24 @@ SELECT * FROM tststats.priv_test_tbl t
+  WHERE a <<< 0 AND (b <<< 0 OR t.* <<< (1, 1) IS NOT NULL); -- Should not leak
+ DELETE FROM tststats.priv_test_tbl WHERE a <<< 0 AND b <<< 0; -- Should not leak
+ 
++-- Join estimates must not leak MCV values through a leaky operator either
++CREATE FUNCTION op_leak_eq(int, int) RETURNS bool
++    AS 'BEGIN RAISE NOTICE ''op_leak_eq => %, %'', $1, $2; RETURN $1 = $2; END'
++    LANGUAGE plpgsql;
++CREATE OPERATOR === (procedure = op_leak_eq, leftarg = int, rightarg = int,
++                     join = eqjoinsel);
++CREATE TABLE priv_test_join (a int, b int);
++INSERT INTO priv_test_join SELECT mod(i,5), mod(i,10) FROM generate_series(1,100) s(i);
++CREATE STATISTICS (mcv) ON a, b FROM priv_test_join;
++ANALYZE priv_test_join;
++EXPLAIN (COSTS OFF) SELECT * FROM tststats.priv_test_tbl t
++  JOIN priv_test_join j ON t.a === j.a AND t.b === j.b; -- Should not leak
++EXPLAIN (COSTS OFF) SELECT * FROM tststats.priv_test_tbl t
++  JOIN priv_test_join j ON t.a === j.a; -- Should not leak
++DROP TABLE priv_test_join;
++DROP OPERATOR === (int, int);
++DROP FUNCTION op_leak_eq(int, int);
++
+ -- Create plain inheritance parent table with no access permissions
+ RESET SESSION AUTHORIZATION;
+ CREATE TABLE tststats.priv_test_parent_tbl (a int, b int);
+diff --git a/src/tools/pgindent/typedefs.list b/src/tools/pgindent/typedefs.list
+index 278b2f3194b..51f5852a7b2 100644
+--- a/src/tools/pgindent/typedefs.list
++++ b/src/tools/pgindent/typedefs.list
+@@ -1404,6 +1404,7 @@ JoinCostWorkspace
+ JoinDomain
+ JoinExpr
+ JoinHashEntry
++JoinPairInfo
+ JoinPath
+ JoinPathExtraData
+ JoinState
+@@ -1732,6 +1733,10 @@ Material
+ MaterialInstrumentation
+ MaterialPath
+ MaterialState
++McvJoinClauses
++McvJoinData
++McvJoinKeys
++McvJoinSide
+ MdPathStr
+ MdfdVec
+ Memoize
+-- 
+2.34.1
+

@@ -187,7 +187,7 @@ The roles can be dropped only when no database of the instance holds the set any
 
 ## Special stands
 
-22 cases cannot be shown by static data in two databases of one server. They need other server versions, a server setting, an extension, a lot of data, or steps between the scripts. Their scripts and rules are in `special/`. Their expected results are in the head of each script and in the second part of the catalog.
+33 cases cannot be shown by static data in two databases of one server. They need other server versions, a server setting, an extension, a lot of data, or steps between the scripts. Their scripts and rules are in `special/`. Their expected results are in the head of each script and in the second part of the catalog.
 
 ## Changing the cases
 

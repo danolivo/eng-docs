@@ -1,0 +1,322 @@
+From 6696f530f8bb93bb167380310c7941d58b0572ca Mon Sep 17 00:00:00 2001
+From: Andrei Lepikhov <lepihov@gmail.com>
+Date: Mon, 14 Dec 2026 12:53:15 +0000
+Subject: [PATCH v2 3/4] Combine extended and per-column MCVs in join estimates
+
+With a single equality join clause, an extended MCV statistics object
+on one side can be combined with the per-column MCV on the other side,
+the same way two extended MCVs are.  That lets the restrictions covered
+by the extended statistics improve the estimate even when the other
+relation has no extended statistics on the join key, which is common
+(think of a fact table with correlated filter and join columns, joined
+to a dimension table).
+
+The per-column side is treated just like in eqjoinsel_inner: its
+restrictions are not considered, its MCV values are unique and not
+NULL, and its stanullfrac is subtracted from the data outside the MCV.
+The same statistic_proc_security_check() is applied, and a default
+ndistinct makes us fall back to the regular estimate.
+
+Author: Tomas Vondra <tomas.vondra@postgresql.org>
+Author: Andrei Lepikhov <lepihov@gmail.com>
+Discussion: https://postgr.es/m/c8c0ff31-3a8a-7562-bbd3-78b2ec65f16c@enterprisedb.com
+---
+ doc/src/sgml/ref/create_statistics.sgml       |   4 +-
+ src/backend/statistics/extended_stats.c       |  71 +++++++++++-
+ src/backend/statistics/mcv.c                  | 103 +++++++++++++++++-
+ .../statistics/extended_stats_internal.h      |  10 ++
+ src/test/regress/expected/stats_ext.out       |   4 +-
+ 5 files changed, 183 insertions(+), 9 deletions(-)
+
+diff --git a/doc/src/sgml/ref/create_statistics.sgml b/doc/src/sgml/ref/create_statistics.sgml
+index 2b4e0c12438..5a3c57ba7a4 100644
+--- a/doc/src/sgml/ref/create_statistics.sgml
++++ b/doc/src/sgml/ref/create_statistics.sgml
+@@ -188,7 +188,9 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
+    The planner can also use <literal>mcv</literal> statistics to estimate
+    equality join clauses of inner and outer joins (but not semi-joins or
+    anti-joins), when statistics objects on both joined tables cover all the
+-   equality clauses between them.  The restrictions on the joined tables
++   equality clauses between them, or for a single equality clause, when a
++   statistics object on one table covers it and there are per-column
++   statistics on the other table.  The restrictions on the joined tables
+    covered by the same statistics objects are taken into account, which helps
+    when they are correlated with the join keys; a single join clause is only
+    estimated this way when there are such restrictions.  This does not apply
+diff --git a/src/backend/statistics/extended_stats.c b/src/backend/statistics/extended_stats.c
+index c500b88e018..82a12b4b747 100644
+--- a/src/backend/statistics/extended_stats.c
++++ b/src/backend/statistics/extended_stats.c
+@@ -3205,6 +3205,59 @@ statext_pick_join_stats(PlannerInfo *root, JoinPairInfo *info,
+ 	return statext_find_matching_mcv(root, rel, attnums, exprs, conditions);
+ }
+ 
++/*
++ * join_selectivity_simple_mcv
++ *		Estimate a single join clause, using an extended MCV on one side and
++ *		a per-column MCV on the other side.
++ *
++ * Returns false (and leaves *sel alone) if the other side has no usable
++ * per-column statistics.
++ */
++static bool
++join_selectivity_simple_mcv(PlannerInfo *root, RelOptInfo *rel,
++							StatisticExtInfo *stat, List *conditions,
++							RelOptInfo *other, Node *clause, Selectivity *sel)
++{
++	OpExpr	   *opexpr = castNode(OpExpr, clause);
++	Node	   *expr;
++	VariableStatData vardata;
++	AttStatsSlot sslot;
++	bool		have_mcvs = false;
++	double		nd;
++	bool		isdefault;
++
++	/* the argument referencing the other relation */
++	expr = linitial(opexpr->args);
++	if (statext_join_arg_relid(root, expr) != other->relid)
++		expr = lsecond(opexpr->args);
++
++	examine_variable(root, expr, 0, &vardata);
++	nd = get_variable_numdistinct(&vardata, &isdefault);
++
++	memset(&sslot, 0, sizeof(sslot));
++
++	/* same security check as eqjoinsel, and don't mix in a default ndistinct */
++	if (!isdefault && HeapTupleIsValid(vardata.statsTuple) &&
++		statistic_proc_security_check(&vardata, get_opcode(opexpr->opno)))
++		have_mcvs = get_attstatsslot(&sslot, vardata.statsTuple,
++									 STATISTIC_KIND_MCV, InvalidOid,
++									 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
++
++	if (have_mcvs)
++	{
++		Form_pg_statistic stats;
++
++		stats = (Form_pg_statistic) GETSTRUCT(vardata.statsTuple);
++		*sel = mcv_combine_simple(root, rel, stat, conditions, &sslot,
++								  stats->stanullfrac, nd, clause);
++	}
++
++	free_attstatsslot(&sslot);
++	ReleaseVariableStats(vardata);
++
++	return have_mcvs;
++}
++
+ /*
+  * statext_join_estimate
+  *		Estimate the join clauses of one pair of relations.
+@@ -3227,7 +3280,8 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
+ 	/*
+ 	 * A single join clause is only worth it with baserel restrictions covered
+ 	 * by the statistics; otherwise the per-column statistics describe it at
+-	 * least as well.
++	 * least as well.  With statistics on one side only, we support a single
++	 * clause, combined with the per-column statistics on the other side.
+ 	 */
+ 	if (list_length(info->clauses) == 1 &&
+ 		conditions1 == NIL && conditions2 == NIL)
+@@ -3235,6 +3289,14 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
+ 	else if (stat1 && stat2)
+ 		sel = mcv_combine_extended(root, rel1, rel2, stat1, stat2,
+ 								   conditions1, conditions2, info->clauses);
++	else if (list_length(info->clauses) == 1 && stat1 &&
++			 join_selectivity_simple_mcv(root, rel1, stat1, conditions1, rel2,
++										 linitial(info->clauses), &sel))
++		 /* sel is set */ ;
++	else if (list_length(info->clauses) == 1 && stat2 &&
++			 join_selectivity_simple_mcv(root, rel2, stat2, conditions2, rel1,
++										 linitial(info->clauses), &sel))
++		 /* sel is set */ ;
+ 	else
+ 		sel = -1;
+ 
+@@ -3249,9 +3311,10 @@ statext_join_estimate(PlannerInfo *root, JoinPairInfo *info,
+  *		Estimate join clauses using extended statistics.
+  *
+  * For each pair of joined relations we look for an extended MCV covering the
+- * join clauses on each side, and combine the two MCVs similarly to
+- * eqjoinsel_inner.  Estimated clauses are added to *estimatedclauses, the
+- * rest is left for the regular estimation.
++ * join clauses on each side.  Similarly to eqjoinsel_inner, we then combine
++ * either two extended MCVs, or (with a single join clause) an extended MCV
++ * with a per-column MCV on the other side.  Estimated clauses are added to
++ * *estimatedclauses, the rest is left for the regular estimation.
+  *
+  * Returns 1.0 quickly when there's nothing to do, so callers don't need to
+  * check anything first.
+diff --git a/src/backend/statistics/mcv.c b/src/backend/statistics/mcv.c
+index 9571cd8aa8b..1e97bab6c10 100644
+--- a/src/backend/statistics/mcv.c
++++ b/src/backend/statistics/mcv.c
+@@ -2348,8 +2348,9 @@ error:
+ /*
+  * Join estimation using MCV lists.
+  *
+- * We combine the extended MCVs on both sides of the join, the same way
+- * eqjoinsel_inner combines two per-column MCVs.  Restrictions on the base relations covered by an extended
++ * We combine an extended MCV on one side of the join with an extended or
++ * per-column MCV on the other side, the same way eqjoinsel_inner combines two
++ * per-column MCVs.  Restrictions on the base relations covered by an extended
+  * MCV are considered too, so we estimate the conditional probability
+  *
+  *	P(join clauses | baserel restrictions on either side)
+@@ -2571,6 +2572,28 @@ mcv_join_keys_from_mcv(McvJoinKeys *keys, MCVList *mcv, int *indexes,
+ 	}
+ }
+ 
++/*
++ * The values of a per-column MCV list (unique and non-NULL) as join keys.
++ */
++static void
++mcv_join_keys_from_sslot(McvJoinKeys *keys, AttStatsSlot *sslot)
++{
++	keys->ngroups = sslot->nvalues;
++	keys->nkeys = 1;
++	keys->values = sslot->values;
++	keys->freqs = palloc_array(double, sslot->nvalues);
++	keys->mcvfreq = keys->nullfreq = 0.0;
++	keys->exact = true;
++
++	for (int i = 0; i < sslot->nvalues; i++)
++	{
++		keys->freqs[i] = sslot->numbers[i];
++		keys->mcvfreq += sslot->numbers[i];
++	}
++
++	keys->survfreq = keys->mcvfreq;
++}
++
+ static void
+ mcv_join_keys_free(McvJoinKeys *keys, bool free_values)
+ {
+@@ -2918,3 +2941,79 @@ mcv_combine_extended(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
+ 
+ 	return s;
+ }
++
++/*
++ * mcv_combine_simple
++ *		Calculate join selectivity by combining an extended MCV list on one
++ *		side with a per-column MCV list on the other side.
++ *
++ * Works like mcv_combine_extended, with a single join clause.  The per-column
++ * side has no restrictions considered, just like in eqjoinsel_inner.
++ */
++Selectivity
++mcv_combine_simple(PlannerInfo *root, RelOptInfo *rel, StatisticExtInfo *stat,
++				   List *conditions, AttStatsSlot *sslot, double stanullfrac,
++				   double nd, Node *clause)
++{
++	OpExpr	   *opexpr = castNode(OpExpr, clause);
++	McvJoinData data;
++	Node	   *arg;
++	List	   *exprs;
++	bool		reverse;
++	int			index;
++	bool	   *matches1,
++			   *matches2;
++	McvJoinClauses jc;
++	McvJoinKeys keys1,
++				keys2;
++	McvJoinSide side1,
++				side2;
++	double		matchprod;
++	int			nmatches;
++	Selectivity s;
++
++	/* the clause may be either (rel op other) or (other op rel) */
++	arg = linitial(opexpr->args);
++	reverse = (statext_join_arg_relid(root, arg) != rel->relid);
++	if (reverse)
++		arg = lsecond(opexpr->args);
++
++	Assert(statext_join_arg_relid(root, arg) == rel->relid);
++	arg = statext_join_arg_expr(root, arg);
++
++	mcv_join_load(root, rel, stat, conditions, &data);
++
++	mcv_join_clauses_init(&jc, 1);
++	mcv_join_clause_add(&jc, opexpr, reverse);
++
++	index = mcv_match_expression(arg, stat->keys, stat->exprs, NULL);
++	Assert(index >= 0 && index < data.mcv->ndimensions);
++
++	mcv_join_keys_from_mcv(&keys1, data.mcv, &index, &opexpr->inputcollid,
++						   1, data.cmatches);
++	mcv_join_keys_from_sslot(&keys2, sslot);
++
++	matches1 = palloc0_array(bool, Max(keys1.ngroups, 1));
++	matches2 = palloc0_array(bool, Max(keys2.ngroups, 1));
++
++	matchprod = mcv_join_match(&jc, &keys1, &keys2, matches1, matches2,
++							   &nmatches);
++
++	exprs = list_make1(arg);
++	mcv_join_side(&side1, &keys1, matches1, data.csel,
++				  mcv_join_nullfrac(root, exprs),
++				  estimate_num_groups(root, exprs, rel->rows, NULL, NULL));
++	mcv_join_side(&side2, &keys2, matches2, 1.0, stanullfrac, nd);
++
++	s = mcv_join_selectivity(matchprod, nmatches, &side1, &side2);
++
++	mcv_join_keys_free(&keys1, true);
++	mcv_join_keys_free(&keys2, false);
++	mcv_join_clauses_free(&jc);
++	pfree(matches1);
++	pfree(matches2);
++	list_free(exprs);
++	mcv_join_unload(&data);
++
++	return s;
++}
+diff --git a/src/include/statistics/extended_stats_internal.h b/src/include/statistics/extended_stats_internal.h
+index 42aebec3f7b..0c3f9715d85 100644
+--- a/src/include/statistics/extended_stats_internal.h
++++ b/src/include/statistics/extended_stats_internal.h
+@@ -142,9 +142,19 @@ extern Selectivity mcv_clause_selectivity_or(PlannerInfo *root,
+ 											 Selectivity *totalsel);
+ 
+ /* join estimation */
++struct AttStatsSlot;
++
+ extern int	statext_join_arg_relid(PlannerInfo *root, Node *expr);
+ extern int	statext_join_relids_relid(PlannerInfo *root, Relids relids);
+ extern Node *statext_join_arg_expr(PlannerInfo *root, Node *expr);
++extern Selectivity mcv_combine_simple(PlannerInfo *root,
++									  RelOptInfo *rel,
++									  StatisticExtInfo *stat,
++									  List *conditions,
++									  struct AttStatsSlot *sslot,
++									  double stanullfrac,
++									  double nd,
++									  Node *clause);
+ extern Selectivity mcv_combine_extended(PlannerInfo *root,
+ 										RelOptInfo *rel1,
+ 										RelOptInfo *rel2,
+diff --git a/src/test/regress/expected/stats_ext.out b/src/test/regress/expected/stats_ext.out
+index 8ff4895eda8..853bb881b3f 100644
+--- a/src/test/regress/expected/stats_ext.out
++++ b/src/test/regress/expected/stats_ext.out
+@@ -3402,7 +3402,7 @@ DROP STATISTICS join_stats_2;
+ SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
+  estimated | actual 
+ -----------+--------
+-     45000 |  50000
++     50000 |  50000
+ (1 row)
+ 
+ -- no MCV on join_test_2 (on the (a+1) expression)
+@@ -3417,7 +3417,7 @@ ANALYZE join_test_2;
+ SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a) where j1.c < 5');
+  estimated | actual 
+ -----------+--------
+-     45000 |  50000
++     50000 |  50000
+ (1 row)
+ 
+ SELECT * FROM check_estimated_rows('select * from join_test_1 j1 join join_test_2 j2 on (j1.a + 1 = j2.a + 1) where j1.c < 5');
+-- 
+2.34.1
+

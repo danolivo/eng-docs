@@ -37,7 +37,7 @@ Prepare the stand of a group once, then run the pairs of the group.
 | Two collation versions | Two OS releases with different glibc or ICU versions, or two clusters made by `initdb` with different locale options. | P13 (`p13_collation`) |
 | Upgrade | An old cluster and a new cluster of a newer major version, and `pg_upgrade`. | P1, P2, P3 (`p01_upgrade`), P8 (`p08_reg_types`) |
 | Dump and restore | Node 2 does not exist before the test: it is made from a dump of node 1. | P18 (`p18_travel`) |
-| Tool state between two steps | A tool that keeps its own state about a table (in ACE: a Merkle tree). For ACE each node must be in its own instance: `mtree` uses a replication slot with a fixed name, and such a name is unique in an instance, not in a database. | V3 (`v03_update_conflict`, `v03_update_conflict_step`), T21 (`t21_type_change`, `t21_type_change_step`), V2, P18 |
+| Tool state between two steps | A tool that keeps its own state about a table (in ACE: a Merkle tree or a block list). For ACE each node must be in its own instance: `mtree` and `blockmap` use a replication slot with a fixed name, and such a name is unique in an instance, not in a database. Each case has a step script `<name>_step`: run it between the two comparisons. | V3 (`v03_update_conflict`), T21 (`t21_type_change`), T22 (`t22_reg_rename`), S17 (`s17_rename_swap`), S18 (`s18_rewrite`), S19 (`s19_add_column`), S20 (`s20_replica_identity`), V8 (`v08_tx_shapes`), V9 (`v09_prepared`, three steps, needs `max_prepared_transactions` > 0 on node 2), V10 (`v10_big_transaction`), K25 (`k25_toast_key`), K26 (`k26_cascade_key`), X13 (`x13_session_defaults`), V2, P18 |
 
 Notes for single cases:
 
@@ -54,6 +54,10 @@ Notes for single cases:
 | P8 | Only node 1 matters: `pg_upgrade --check` must refuse one of its tables. |
 | V3 | Run the step pair in a way that is not replicated between the nodes. |
 | T21 | The step changes only the catalog of node 2 (`ALTER TYPE`). A tool without its own state needs no stand of its own for this case. |
+| T22 | The step renames a table and a type on node 2. The rows do not change, but their text does. |
+| S18 | A table in a publication cannot become unlogged. A tool that reads changes by logical decoding puts its tables into a publication; then the step leaves `sp.s18_unlogged` as it is, with a warning. |
+| V9 | The second step leaves a prepared transaction on node 2. Commit it or roll it back before the next case. |
+| V10, X13 | The step changes settings of the database of node 2 (`ALTER DATABASE`). Reset them after the case, as its head says. |
 
 Three cases of this kind have their tables in the main set: V1 (`ver.v01_block_error`, one row of node 2 cannot be read), V6 (`ver.v06_text_collisions`) and V7 (`ver.v07_lost_label`, one stored value of node 2 cannot be read).
 
@@ -68,7 +72,7 @@ Three cases of this kind have their tables in the main set: V1 (`ver.v01_block_e
 
 ## State of the scripts
 
-Every pair was run in full on PostgreSQL 18.6 and 18.7 with `track_commit_timestamp = on` and `wal_level = logical`. The extensions were PostGIS 3.7.0 and TimescaleDB 2.32.0. The steps of a comparison tool are not a part of this state.
+Every pair was run in full on PostgreSQL 18.6 and 18.7 with `track_commit_timestamp = on` and `wal_level = logical`. The pairs S17 to S20, T22, V8 to V10, K25, K26 and X13 and their steps were run on PostgreSQL 18.7 only. The extensions were PostGIS 3.7.0 and TimescaleDB 2.32.0. The steps of a comparison tool are not a part of this state.
 
 - Two server versions. `x04_versions` and `p17_ext_versions`: version 15 against 18. `n16_float_text`: version 11 against 18. `p01_upgrade`: `pg_upgrade --copy` from version 15 to 18.
 - Two OS releases. `p13_collation`: version 15 on Ubuntu 18.04 (glibc 2.27, ICU 60) against version 15 on Debian 12 (glibc 2.36, ICU 72).

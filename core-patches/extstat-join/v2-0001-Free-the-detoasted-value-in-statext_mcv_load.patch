@@ -1,0 +1,45 @@
+From 672158fb5dc368813d51dd5f4fc2175d490dda63 Mon Sep 17 00:00:00 2001
+From: Andrei Lepikhov <lepihov@gmail.com>
+Date: Mon, 14 Dec 2026 12:50:51 +0000
+Subject: [PATCH v2 1/4] Free the detoasted value in statext_mcv_load()
+
+statext_mcv_deserialize() copies everything it needs out of the
+serialized MCV list, so a detoasted copy of it was just left behind in
+the caller's memory context, once per call.  That hardly matters for
+single-table estimates, but join estimation with extended statistics
+loads MCV lists repeatedly.
+
+Author: Andrei Lepikhov <lepihov@gmail.com>
+---
+ src/backend/statistics/mcv.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/statistics/mcv.c b/src/backend/statistics/mcv.c
+index e504d56079f..a59391075d8 100644
+--- a/src/backend/statistics/mcv.c
++++ b/src/backend/statistics/mcv.c
+@@ -555,6 +555,7 @@ build_column_frequencies(SortItem *groups, int ngroups,
+ MCVList *
+ statext_mcv_load(Oid mvoid, bool inh)
+ {
++	bytea	   *data;
+ 	MCVList    *result;
+ 	bool		isnull;
+ 	Datum		mcvlist;
+@@ -572,7 +573,12 @@ statext_mcv_load(Oid mvoid, bool inh)
+ 			 "requested statistics kind \"%c\" is not yet built for statistics object %u",
+ 			 STATS_EXT_MCV, mvoid);
+ 
+-	result = statext_mcv_deserialize(DatumGetByteaP(mcvlist));
++	data = DatumGetByteaP(mcvlist);
++	result = statext_mcv_deserialize(data);
++
++	/* the deserialized list is a copy, so free a detoasted value */
++	if ((Pointer) data != DatumGetPointer(mcvlist))
++		pfree(data);
+ 
+ 	ReleaseSysCache(htup);
+ 
+-- 
+2.34.1
+
