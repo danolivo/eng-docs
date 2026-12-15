@@ -1,0 +1,14 @@
+== 2026-12-09 19:49:58 scenario diff-storm 300 3
+SCENARIO-OK
+
+Recommendation: To check for possible causes of SSH connectivity issues and get
+recommendations, rerun the ssh command with the --troubleshoot option.
+
+gcloud compute ssh pgbm-ctl --project=andrei-dev --zone=us-east1-b --troubleshoot
+
+Or, to investigate an IAP tunneling issue:
+
+gcloud compute ssh pgbm-ctl --project=andrei-dev --zone=us-east1-b --troubleshoot --tunnel-through-iap
+
+ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [255].
+SCENARIO-FAILED (exit 255)

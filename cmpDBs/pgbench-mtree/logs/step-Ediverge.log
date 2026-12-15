@@ -1,0 +1,17 @@
+== 2026-12-09 20:44:31 scenario diverge 50
+ pg_replication_origin_create 
+------------------------------
+                            2
+(1 row)
+
+ pg_replication_origin_session_setup 
+-------------------------------------
+ 
+(1 row)
+
+== 2026-12-09 20:44:31 0.117 s, exit 0: qs 1 SELECT pg_replication_origin_session_setup('pgbm_diverge');
+        UPDATE pgbench_accounts SET filler = 'diverged ' || now()
+        WHERE aid IN (SELECT 1 + i * 10000 FROM generate_series(0, 50 - 1) i)
+== 2026-12-09 20:44:31 n1: 50 accounts changed only there (aid 1, step 10000)
+SCENARIO-OK
+SCENARIO-OK

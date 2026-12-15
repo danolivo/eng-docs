@@ -1,0 +1,1 @@
+SELECT calls, round(total_exec_time) ms, round((total_exec_time/calls)::numeric,1) per_call, rows, shared_blks_hit+shared_blks_read blks, left(regexp_replace(query,'\s+',' ','g'),140) q FROM pg_stat_statements s JOIN pg_roles r ON r.oid=s.userid WHERE rolname='ace' ORDER BY total_exec_time DESC LIMIT 8;

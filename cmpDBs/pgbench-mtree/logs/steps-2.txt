@@ -1,0 +1,8 @@
+run B300 300 420 LISTEN_ARGS=--rehash-batch=1,--rehash-interval=1h
+rate Bmax 0 8 300
+run C300 300 300 DIFF_INTERVAL=0 LISTEN_ARGS=--rehash-interval=1s
+scen Cstorm 30 diff-storm 300 3
+rate Cmax 0 8 300
+run D300 300 420 LISTEN=0 DIFF_INTERVAL=0
+rate Dmax 0 8 300
+run S50 50 900 BLOCK_SIZE=100 LISTEN_ARGS=--rehash-interval=1s,--rehash-batch=2000

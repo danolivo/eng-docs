@@ -1,0 +1,38 @@
+== 13:36:45 init the database on every node, scale 10
+[n1] == 2026-12-08 12:36:48 n1: pgbench -i -s 10 -I dtgvp
+[n1] == 2026-12-08 12:36:51 n1: database ready: 1000000 accounts
+[n1] NOTICE:  role "ace" has already been granted membership in role "bench" by role "postgres"
+[n1] dropping old tables...
+[n1] NOTICE:  table "pgbench_accounts" does not exist, skipping
+[n1] NOTICE:  table "pgbench_branches" does not exist, skipping
+[n1] NOTICE:  table "pgbench_history" does not exist, skipping
+[n1] NOTICE:  table "pgbench_tellers" does not exist, skipping
+[n1] creating tables...
+[n1] generating data (client-side)...
+[n1] 100 of 100 tuples (100%) of pgbench_tellers done (elapsed 0.00 s, remaining 0.00 s)
+[n1] 1000000 of 1000000 tuples (100%) of pgbench_accounts done (elapsed 1.24 s, remaining 0.00 s)
+[n1] vacuuming...
+[n1] creating primary keys...
+[n1] done in 2.05 s (drop tables 0.00 s, create tables 0.01 s, client-side generate 1.28 s, vacuum 0.18 s, primary keys 0.57 s).
+[n2] == 2026-12-08 12:36:48 n2: pgbench -i -s 10 -I dtgvp
+[n2] == 2026-12-08 12:36:51 n2: database ready: 1000000 accounts
+[n2] NOTICE:  role "ace" has already been granted membership in role "bench" by role "postgres"
+[n2] dropping old tables...
+[n2] NOTICE:  table "pgbench_accounts" does not exist, skipping
+[n2] NOTICE:  table "pgbench_branches" does not exist, skipping
+[n2] NOTICE:  table "pgbench_history" does not exist, skipping
+[n2] NOTICE:  table "pgbench_tellers" does not exist, skipping
+[n2] creating tables...
+[n2] generating data (client-side)...
+[n2] 100 of 100 tuples (100%) of pgbench_tellers done (elapsed 0.00 s, remaining 0.00 s)
+[n2] 1000000 of 1000000 tuples (100%) of pgbench_accounts done (elapsed 1.29 s, remaining 0.00 s)
+[n2] vacuuming...
+[n2] creating primary keys...
+[n2] done in 2.09 s (drop tables 0.00 s, create tables 0.01 s, client-side generate 1.32 s, vacuum 0.18 s, primary keys 0.57 s).
+== 13:36:51 subscriptions
+[n1] == 2026-12-08 12:36:54 n1: subscription pgbm_n1_from_n2 created
+[n1] NOTICE:  created replication slot "pgbm_n1_from_n2" on publisher
+[n2] == 2026-12-08 12:36:57 n2: subscription pgbm_n2_from_n1 created
+[n2] NOTICE:  created replication slot "pgbm_n2_from_n1" on publisher
+== 13:36:57 stand ready; start the run with ./run.sh
+STAND-OK

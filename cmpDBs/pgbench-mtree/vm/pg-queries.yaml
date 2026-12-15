@@ -1,0 +1,264 @@
+# Custom queries of postgres_exporter (the default metrics are off).
+# Metric name = <query name>_<column>.
+pgbm_wal:
+  query: |
+    SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::float8 AS lsn_bytes,
+           wal_records::float8 AS records,
+           wal_fpi::float8 AS fpi,
+           wal_bytes::float8 AS bytes
+    FROM pg_stat_wal
+  master: true
+  metrics:
+    - lsn_bytes:
+        usage: "COUNTER"
+        description: "Current WAL insert position in bytes; its rate is the WAL write rate"
+    - records:
+        usage: "COUNTER"
+        description: "WAL records"
+    - fpi:
+        usage: "COUNTER"
+        description: "WAL full page images"
+    - bytes:
+        usage: "COUNTER"
+        description: "WAL bytes (pg_stat_wal)"
+
+pgbm_db:
+  query: |
+    SELECT xact_commit::float8 AS xact_commit,
+           xact_rollback::float8 AS xact_rollback,
+           blks_read::float8 AS blks_read,
+           blks_hit::float8 AS blks_hit,
+           tup_inserted::float8 AS tup_inserted,
+           tup_updated::float8 AS tup_updated,
+           tup_deleted::float8 AS tup_deleted,
+           pg_database_size(current_database())::float8 AS size_bytes
+    FROM pg_stat_database WHERE datname = current_database()
+  master: true
+  metrics:
+    - xact_commit:
+        usage: "COUNTER"
+        description: "Commits in the database (pgbench, apply workers, ACE)"
+    - xact_rollback:
+        usage: "COUNTER"
+        description: "Rollbacks in the database"
+    - blks_read:
+        usage: "COUNTER"
+        description: "Blocks read from the OS"
+    - blks_hit:
+        usage: "COUNTER"
+        description: "Blocks found in shared buffers"
+    - tup_inserted:
+        usage: "COUNTER"
+        description: "Rows inserted"
+    - tup_updated:
+        usage: "COUNTER"
+        description: "Rows updated"
+    - tup_deleted:
+        usage: "COUNTER"
+        description: "Rows deleted"
+    - size_bytes:
+        usage: "GAUGE"
+        description: "Database size"
+
+pgbm_slot:
+  query: |
+    SELECT slot_name,
+           active::int::float8 AS active,
+           COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn), 0)::float8 AS confirmed_lag_bytes,
+           COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::float8 AS retained_bytes
+    FROM pg_replication_slots
+    WHERE slot_type = 'logical' AND database = current_database()
+  master: true
+  metrics:
+    - slot_name:
+        usage: "LABEL"
+        description: "Slot name"
+    - active:
+        usage: "GAUGE"
+        description: "1 when a consumer holds the slot"
+    - confirmed_lag_bytes:
+        usage: "GAUGE"
+        description: "WAL after the position the consumer confirmed"
+    - retained_bytes:
+        usage: "GAUGE"
+        description: "WAL the slot keeps on disk"
+
+pgbm_walsender:
+  query: |
+    SELECT application_name,
+           COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), sent_lsn), 0)::float8 AS sent_lag_bytes,
+           COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), flush_lsn), 0)::float8 AS flush_lag_bytes,
+           COALESCE(EXTRACT(epoch FROM replay_lag), 0)::float8 AS replay_lag_seconds
+    FROM pg_stat_replication
+  master: true
+  metrics:
+    - application_name:
+        usage: "LABEL"
+        description: "Subscription name or the application_name of ACE"
+    - sent_lag_bytes:
+        usage: "GAUGE"
+        description: "WAL not sent yet"
+    - flush_lag_bytes:
+        usage: "GAUGE"
+        description: "WAL not flushed by the consumer yet"
+    - replay_lag_seconds:
+        usage: "GAUGE"
+        description: "Time between a local flush and its apply on the consumer (0 when idle)"
+
+pgbm_sub:
+  query: |
+    SELECT subname,
+           apply_error_count::float8 AS apply_errors,
+           sync_error_count::float8 AS sync_errors
+    FROM pg_stat_subscription_stats
+  master: true
+  metrics:
+    - subname:
+        usage: "LABEL"
+        description: "Subscription"
+    - apply_errors:
+        usage: "COUNTER"
+        description: "Errors of the apply worker"
+    - sync_errors:
+        usage: "COUNTER"
+        description: "Errors of table synchronization"
+
+pgbm_table:
+  query: |
+    SELECT relname,
+           n_live_tup::float8 AS live_rows,
+           n_dead_tup::float8 AS dead_rows,
+           pg_total_relation_size(relid)::float8 AS size_bytes,
+           COALESCE(seq_scan, 0)::float8 AS seq_scan,
+           COALESCE(seq_tup_read, 0)::float8 AS seq_tup_read,
+           COALESCE(idx_scan, 0)::float8 AS idx_scan,
+           COALESCE(idx_tup_fetch, 0)::float8 AS idx_tup_fetch,
+           COALESCE(EXTRACT(epoch FROM GREATEST(last_analyze, last_autoanalyze)), 0)::float8 AS analyzed
+    FROM pg_stat_user_tables
+    WHERE schemaname = 'public' AND (relname LIKE 'pgbench%' OR relname IN ('pgbm_pair', 'pgbm_move'))
+  master: true
+  metrics:
+    - relname:
+        usage: "LABEL"
+        description: "Table"
+    - live_rows:
+        usage: "GAUGE"
+        description: "Live rows (estimate)"
+    - dead_rows:
+        usage: "GAUGE"
+        description: "Dead rows (estimate)"
+    - size_bytes:
+        usage: "GAUGE"
+        description: "Table size with indexes and TOAST"
+    - seq_scan:
+        usage: "COUNTER"
+        description: "Seq Scans"
+    - seq_tup_read:
+        usage: "COUNTER"
+        description: "Rows read by Seq Scans"
+    - idx_scan:
+        usage: "COUNTER"
+        description: "Index scans"
+    - idx_tup_fetch:
+        usage: "COUNTER"
+        description: "Rows fetched by index scans"
+    - analyzed:
+        usage: "GAUGE"
+        description: "Time of the last ANALYZE (epoch), 0 = never"
+
+# Tree tables of ACE mtree (schema pgedge_ace) and block tables of ACE
+# blockmap (schema pgedge_ace_blockmap, bm_<hash>). Hypotheses H1-H3, H7,
+# H9: rows read per scan type, statistics, dead rows.
+pgbm_tree:
+  query: |
+    SELECT relname,
+           n_live_tup::float8 AS rows,
+           n_dead_tup::float8 AS dead_rows,
+           COALESCE(seq_scan, 0)::float8 AS seq_scan,
+           COALESCE(seq_tup_read, 0)::float8 AS seq_tup_read,
+           COALESCE(idx_scan, 0)::float8 AS idx_scan,
+           COALESCE(idx_tup_fetch, 0)::float8 AS idx_tup_fetch,
+           n_tup_upd::float8 AS updated,
+           COALESCE(EXTRACT(epoch FROM GREATEST(last_analyze, last_autoanalyze)), 0)::float8 AS analyzed
+    FROM pg_stat_user_tables
+    WHERE (schemaname = 'pgedge_ace' AND relname LIKE 'ace\_mtree\_%' AND relname <> 'ace_mtree_metadata')
+       OR (schemaname = 'pgedge_ace_blockmap' AND relname LIKE 'bm\_%')
+  master: true
+  metrics:
+    - relname:
+        usage: "LABEL"
+        description: "Tree table"
+    - rows:
+        usage: "GAUGE"
+        description: "Live rows (all levels of the tree)"
+    - dead_rows:
+        usage: "GAUGE"
+        description: "Dead rows"
+    - seq_scan:
+        usage: "COUNTER"
+        description: "Seq Scans"
+    - seq_tup_read:
+        usage: "COUNTER"
+        description: "Rows read by Seq Scans"
+    - idx_scan:
+        usage: "COUNTER"
+        description: "Index scans (Bitmap scans count here too)"
+    - idx_tup_fetch:
+        usage: "COUNTER"
+        description: "Rows fetched by index scans"
+    - updated:
+        usage: "COUNTER"
+        description: "Rows updated"
+    - analyzed:
+        usage: "GAUGE"
+        description: "Time of the last ANALYZE (epoch), 0 = never"
+
+# The statements of the role ace with the most time (pg_stat_statements).
+pgbm_ace_stmt:
+  query: |
+    SELECT s.queryid::text AS queryid,
+           min(left(regexp_replace(s.query, '\s+', ' ', 'g'), 90)) AS query,
+           sum(s.calls)::float8 AS calls,
+           sum(s.total_exec_time)::float8 AS total_ms,
+           sum(s.plans)::float8 AS plans,
+           sum(s.total_plan_time)::float8 AS plan_ms,
+           sum(s.rows)::float8 AS rows,
+           sum(s.shared_blks_hit + s.shared_blks_read)::float8 AS blks,
+           sum(s.shared_blks_read)::float8 AS blks_read
+    FROM pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+    WHERE r.rolname = 'ace'
+    -- One row per queryid: pg_stat_statements can keep one queryid in
+    -- several rows (toplevel, texts that differ in white space), and two
+    -- rows with the same labels make the exporter fail the whole scrape.
+    GROUP BY s.queryid
+    ORDER BY sum(s.total_exec_time + s.total_plan_time) DESC
+    LIMIT 40
+  master: true
+  metrics:
+    - queryid:
+        usage: "LABEL"
+        description: "queryid"
+    - query:
+        usage: "LABEL"
+        description: "Start of the normalized query text"
+    - calls:
+        usage: "COUNTER"
+        description: "Calls"
+    - total_ms:
+        usage: "COUNTER"
+        description: "Execution time, ms"
+    - plans:
+        usage: "COUNTER"
+        description: "Times the statement was planned"
+    - plan_ms:
+        usage: "COUNTER"
+        description: "Planning time, ms (pg_stat_statements.track_planning)"
+    - rows:
+        usage: "COUNTER"
+        description: "Rows returned or changed"
+    - blks:
+        usage: "COUNTER"
+        description: "Shared buffers hit + read"
+    - blks_read:
+        usage: "COUNTER"
+        description: "Shared buffers read from the OS"

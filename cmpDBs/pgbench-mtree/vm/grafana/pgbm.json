@@ -1,0 +1,2032 @@
+{
+  "uid": "pgbm",
+  "title": "pgbench + ACE mtree stand",
+  "editable": true,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": [
+    "pgbm"
+  ],
+  "panels": [
+    {
+      "type": "row",
+      "title": "Load",
+      "id": 1,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "pgbench TPS (client side, per node)",
+      "id": 2,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Last progress line of pgbench -P 5 on each node.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbench_tps{node=~\"n.*\"}",
+          "legendFormat": "{{node}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "sum(pgbench_tps{node=~\"n.*\"})",
+          "legendFormat": "total"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "pgbench latency and schedule lag",
+      "id": 3,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Schedule lag is the delay behind the -R rate. When it grows, the node cannot keep the rate.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbench_latency_ms",
+          "legendFormat": "{{node}} latency"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "pgbench_schedule_lag_ms",
+          "legendFormat": "{{node}} schedule lag"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Commits per second on the server (pgbench, apply workers, ACE)",
+      "id": 4,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(pgbm_db_xact_commit[30s])",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "CPU busy",
+      "id": 5,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "100 * (1 - avg by (node) (rate(node_cpu_seconds_total{mode=\"idle\"}[30s])))",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Logical replication",
+      "id": 6,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 17
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Replication lag, seconds",
+      "id": 7,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "replay_lag of the walsender on the publisher. pgbm_n2_from_n1 is the way from n1 to n2. 0 when there is nothing to send.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbm_walsender_replay_lag_seconds{application_name=~\"pgbm_.*\"}",
+          "legendFormat": "{{application_name}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Replication lag, bytes (WAL not confirmed by the subscriber)",
+      "id": 8,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "pg_current_wal_lsn() - confirmed_flush_lsn of the slot of each subscription, on the publisher.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbm_slot_confirmed_lag_bytes{slot_name=~\"pgbm_.*\"}",
+          "legendFormat": "{{slot_name}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "ACE CDC slot: WAL not confirmed by ACE listen",
+      "id": 9,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Grows when listen is not running or cannot follow the changes. The second series is 0 or 1.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbm_slot_confirmed_lag_bytes{slot_name!~\"pgbm_.*\"}",
+          "legendFormat": "{{node}} {{slot_name}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "pgbm_slot_active{slot_name!~\"pgbm_.*\"}",
+          "legendFormat": "{{node}} active (1 = listen holds the slot)"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Errors of the apply workers (last 5 min)",
+      "id": 10,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "increase(pgbm_sub_apply_errors[5m])",
+          "legendFormat": "{{node}} {{subname}}"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "WAL",
+      "id": 11,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "WAL write",
+      "id": 12,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Rate of pg_current_wal_lsn(). Includes the WAL of the apply workers and of ACE.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 35
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(pgbm_wal_lsn_bytes[30s])",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "WAL records and full page images per second",
+      "id": 13,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 35
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(pgbm_wal_records[30s])",
+          "legendFormat": "{{node}} records"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "rate(pgbm_wal_fpi[30s])",
+          "legendFormat": "{{node}} FPI"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Disk IO",
+      "id": 14,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 43
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Disk write",
+      "id": 15,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 44
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(node_disk_written_bytes_total{device=~\"sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+\"}[30s])",
+          "legendFormat": "{{node}} {{device}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Disk read",
+      "id": 16,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 44
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(node_disk_read_bytes_total{device=~\"sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+\"}[30s])",
+          "legendFormat": "{{node}} {{device}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Disk IOPS",
+      "id": 17,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 52
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "iops",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(node_disk_writes_completed_total{device=~\"sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+\"}[30s])",
+          "legendFormat": "{{node}} write"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "rate(node_disk_reads_completed_total{device=~\"sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+\"}[30s])",
+          "legendFormat": "{{node}} read"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Disk busy",
+      "id": 18,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 52
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "100 * rate(node_disk_io_time_seconds_total{device=~\"sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+\"}[30s])",
+          "legendFormat": "{{node}} {{device}}"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "ACE",
+      "id": 19,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 60
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "ACE phase",
+      "id": 20,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 0,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "waiting"
+                },
+                "1": {
+                  "text": "mtree init"
+                },
+                "2": {
+                  "text": "mtree build"
+                },
+                "3": {
+                  "text": "listen + diffs"
+                },
+                "4": {
+                  "text": "stopped"
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "horizontal"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_phase",
+          "legendFormat": "phase",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "ACE listen (mtree or blockmap)",
+      "id": 21,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 4,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "horizontal"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_mtree_listen_up",
+          "legendFormat": "running",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "ace_mtree_listen_restarts_total",
+          "legendFormat": "restarts",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "ACE binary",
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 8,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "horizontal"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_info",
+          "legendFormat": "{{version}}",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Build time (mtree or blockmap)",
+      "id": 23,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 12,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "horizontal"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_mtree_build_seconds",
+          "legendFormat": "{{table}}",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "table-diff runs / errors",
+      "id": 24,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "horizontal"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_mtree_diff_runs_total",
+          "legendFormat": "{{table}} runs",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "ace_mtree_diff_errors_total",
+          "legendFormat": "{{table}} errors",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Diff time (mtree table-diff, or table-diff with the block list)",
+      "id": 25,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "always",
+            "pointSize": 4,
+            "lineInterpolation": "stepAfter",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_mtree_diff_seconds",
+          "legendFormat": "{{table}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Rows found by the diff / still different after table-rerun",
+      "id": 26,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Under load, rows of the other node can be not replicated yet: found rows are expected for hot rows. table-rerun reads the found rows again after RERUN_DELAY seconds.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 67
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "always",
+            "pointSize": 4,
+            "lineInterpolation": "stepAfter",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_mtree_diff_rows",
+          "legendFormat": "{{table}} found"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "ace_mtree_diff_confirmed_rows",
+          "legendFormat": "{{table}} after rerun"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Last diff: nodes without CDC catch-up (mtree) / blocks that differ and whole-table diffs (blockmap)",
+      "id": 27,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "mtree: cdc_skipped_nodes, counted from the warning in the diff log. blockmap: the blocks whose hashes differ in the last table-diff, and the diffs that compared the whole table instead of these blocks.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 75
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "stepAfter",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "ace_mtree_diff_cdc_skipped_nodes",
+          "legendFormat": "nodes without catch-up {{table}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "ace_mtree_diff_blocks",
+          "legendFormat": "blocks differ {{table}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "C",
+          "expr": "increase(ace_mtree_diff_full_scans_total[5m])",
+          "legendFormat": "whole-table diffs in 5 min {{table}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Table size (with indexes)",
+      "id": 28,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 75
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbm_table_size_bytes",
+          "legendFormat": "{{node}} {{relname}}"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "ACE queries and tree or block tables (hypotheses of #293)",
+      "id": 29,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 83
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "ACE statements: shared buffers per call (top 10, all nodes)",
+      "id": 30,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "pg_stat_statements of the role ace. A statement whose buffers per call grow with the tree size reads the whole tree or a whole level.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 84
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "topk(10, sum by (query) (rate(pgbm_ace_stmt_blks[5m])) / sum by (query) (rate(pgbm_ace_stmt_calls[5m]) > 0))",
+          "legendFormat": "{{query}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "ACE statements: execution and planning time per second (top 10, all nodes)",
+      "id": 31,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Planning time needs pg_stat_statements.track_planning = on. A statement planned at every call (plans = calls) with planning much longer than execution is a cost of a custom plan per call.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 84
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "topk(10, sum by (query) (rate(pgbm_ace_stmt_total_ms[5m])))",
+          "legendFormat": "exec {{query}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "topk(5, sum by (query) (rate(pgbm_ace_stmt_plan_ms[5m])))",
+          "legendFormat": "plan {{query}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tree or block tables: rows read by Seq Scan per second",
+      "id": 32,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "mtree build reads a new tree table twice with Seq Scan (CREATE INDEX). After that it should be 0 with keep_server_seqscan false. With true, a large value at a large tree is a candidate for H9.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 92
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(pgbm_tree_seq_tup_read[1m])",
+          "legendFormat": "{{node}} {{relname}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tree or block tables: rows fetched by index scans per second",
+      "id": 33,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "Bitmap scans count here too. Compare with the number of changed rows: much more means a lookup reads many leaves (H1-H3).",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 92
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(pgbm_tree_idx_tup_fetch[1m])",
+          "legendFormat": "{{node}} {{relname}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tree or block tables: rows and dead rows",
+      "id": 34,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 100
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "pgbm_tree_rows",
+          "legendFormat": "{{node}} {{relname}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "pgbm_tree_dead_rows",
+          "legendFormat": "{{node}} {{relname}} dead"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tree or block tables: minutes since ANALYZE (-1 = never)",
+      "id": 35,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "H1: right after build the tree tables have no column statistics until autoanalyze runs.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 100
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "(time() - pgbm_tree_analyzed) / 60 and pgbm_tree_analyzed > 0",
+          "legendFormat": "{{node}} {{relname}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "(pgbm_tree_analyzed == 0) - 1",
+          "legendFormat": "{{node}} {{relname}} never"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "User tables: rows read by Seq Scan per second",
+      "id": 36,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "ACE and pgbench together; pgbench reads by key only.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 108
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "rate(pgbm_table_seq_tup_read[1m])",
+          "legendFormat": "{{node}} {{relname}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "User tables: minutes since ANALYZE (-1 = never)",
+      "id": 37,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgbm-prom"
+      },
+      "description": "",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 108
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "pointSize": 4,
+            "lineInterpolation": "linear",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "A",
+          "expr": "(time() - pgbm_table_analyzed) / 60 and pgbm_table_analyzed > 0",
+          "legendFormat": "{{node}} {{relname}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgbm-prom"
+          },
+          "refId": "B",
+          "expr": "(pgbm_table_analyzed == 0) - 1",
+          "legendFormat": "{{node}} {{relname}} never"
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  }
+}

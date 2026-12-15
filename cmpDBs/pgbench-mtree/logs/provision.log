@@ -1,0 +1,13 @@
+== 21:01:04 pgbm-n1 exists
+== 21:01:05 pgbm-n2 exists
+== 21:01:07 pgbm-ctl exists
+No change requested; skipping update for [pgbm-ctl].
+== 21:01:10 ACE binary: v1.5.1-415-gbc07246
+== 21:01:15 nodes: 10.142.0.10 10.142.0.11; ctl: 10.142.0.14; clients from 10.142.0.0/20
+== 21:01:30 n1: setup already started; files updated
+== 21:01:47 n2: setup already started; files updated
+== 2026-12-09 20:02:20 ACE API: running on port 5000
+ctl: dashboard, Prometheus targets and ACE API refreshed
+== 21:02:20 ctl: setup already started; files updated
+wait for SETUP-OK on every VM: ./status.sh
+PROVISION-OK

@@ -1,0 +1,16 @@
+[n1] == 2026-12-09 20:50:11 n1: load stopped
+[n2] == 2026-12-09 20:50:11 n2: load stopped
+pgbm-ace: inactive
+== 2026-12-09 20:50:17 waiting for the subscriptions (at most 600 s)
+== 2026-12-09 20:50:18 subscriptions confirmed: 1/B7732B38 1/BC451D18
+== 2026-12-09 20:50:19 blockmap update: exit 0, 1 s
+table                 blockmap diff   blocks  full table-diff
+pgbench_accounts           44 (rc=0)       44         44 (rc=0)
+pgbench_branches            0 (rc=0)        0          0 (rc=0)
+pgbench_tellers             0 (rc=0)        0          0 (rc=0)
+pgbench_history             0 (rc=0)        0          0 (rc=0)
+pgbm_pair                   0 (rc=0)        0          0 (rc=0)
+pgbm_move                  40 (rc=0)        2         40 (rc=0)
+== 2026-12-09 20:50:43 results in /var/lib/pgbm/ace/final-20261209-205018
+FINAL-CHECK-DIFFERENCES
+STOP-OK

@@ -1,0 +1,7 @@
+# VMs of the stand for CLOUD=hosts. Copy to hosts.conf and edit.
+# ROLE  INTERNAL_IP  SSH_TARGET           [EXTERNAL_IP]
+n1      10.0.1.11    admin@203.0.113.11
+n2      10.0.1.12    admin@203.0.113.12
+ctl     10.0.1.10    admin@203.0.113.10   203.0.113.10
+# subnet of the internal addresses; pg_hba.conf takes passwords from it
+cidr    10.0.1.0/24

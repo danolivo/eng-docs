@@ -1,0 +1,19 @@
+== 2026-12-09 20:43:50 scenario update 
+2026/12/09 20:43:50 INFO Cluster pgbm exists
+2026/12/09 20:43:51 INFO node n1: another process reads slot ace_blockmap_slot; hashing the dirty blocks only
+2026/12/09 20:43:55 INFO Hashed 95 dirty blocks of public.pgbench_accounts on node n1 again; 7 were busy in another session
+2026/12/09 20:43:55 INFO Hashed 4 dirty blocks of public.pgbench_branches on node n1 again; 4 were busy in another session
+2026/12/09 20:43:55 INFO Hashed 1 dirty blocks of public.pgbench_history on node n1 again; 1 were busy in another session
+2026/12/09 20:43:55 INFO Hashed 5 dirty blocks of public.pgbench_tellers on node n1 again; 3 were busy in another session
+2026/12/09 20:43:55 INFO Hashed 0 dirty blocks of public.pgbm_move on node n1 again; 0 were busy in another session
+2026/12/09 20:43:55 INFO Hashed 7 dirty blocks of public.pgbm_pair on node n1 again; 0 were busy in another session
+2026/12/09 20:43:55 INFO node n2: another process reads slot ace_blockmap_slot; hashing the dirty blocks only
+2026/12/09 20:43:57 INFO Hashed 100 dirty blocks of public.pgbench_accounts on node n2 again; 3 were busy in another session
+2026/12/09 20:43:57 INFO Hashed 6 dirty blocks of public.pgbench_branches on node n2 again; 2 were busy in another session
+2026/12/09 20:43:57 INFO Hashed 0 dirty blocks of public.pgbench_history on node n2 again; 2 were busy in another session
+2026/12/09 20:43:57 INFO Hashed 6 dirty blocks of public.pgbench_tellers on node n2 again; 2 were busy in another session
+2026/12/09 20:43:57 INFO Hashed 0 dirty blocks of public.pgbm_move on node n2 again; 0 were busy in another session
+2026/12/09 20:43:57 INFO Hashed 8 dirty blocks of public.pgbm_pair on node n2 again; 0 were busy in another session
+== 2026-12-09 20:43:57 7.400 s, exit 0: /usr/local/bin/ace blockmap update pgbm
+SCENARIO-OK
+SCENARIO-OK

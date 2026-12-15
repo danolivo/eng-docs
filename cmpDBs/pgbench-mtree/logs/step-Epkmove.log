@@ -1,0 +1,15 @@
+== 2026-12-09 20:47:05 scenario pk-move 20
+ pg_replication_origin_create 
+------------------------------
+(0 rows)
+
+ pg_replication_origin_session_setup 
+-------------------------------------
+ 
+(1 row)
+
+== 2026-12-09 20:47:05 0.170 s, exit 0: qs 1 SELECT pg_replication_origin_session_setup('pgbm_diverge');
+        UPDATE pgbm_move SET id = id + 260000000 WHERE id BETWEEN 31856 AND 31875
+== 2026-12-09 20:47:05 n1: ids 31856..31875 moved to +260000000 only there; expect 2 x 20 rows in table-diff
+SCENARIO-OK
+SCENARIO-OK

@@ -1,0 +1,13 @@
+== 2026-12-09 20:41:34 scenario rebuild pgbench_history
+== 2026-12-09 20:41:35 build waits for the slot: pause listen for 1 min
+== 2026-12-09 20:42:17 43.126 s, exit 0: blockmap build pgbench_history
+2026/12/09 20:42:10 INFO node n1: build holds slot ace_blockmap_slot at 1/A35EB3F8
+2026/12/09 20:42:10 INFO node n2: build holds slot ace_blockmap_slot at 1/9E451728
+2026/12/09 20:42:10 INFO node n1: reading the changes of public.pgbench_history from 1/A277BD00 to 1/A35EB3F8
+2026/12/09 20:42:14 INFO Reached drain target LSN 1/A35EB3F8; stopping replication stream
+2026/12/09 20:42:14 INFO Stored 653 blocks of public.pgbench_history on node n1
+2026/12/09 20:42:14 INFO node n2: reading the changes of public.pgbench_history from 1/9D593F10 to 1/9E451728
+2026/12/09 20:42:16 INFO Reached drain target LSN 1/9E451728; stopping replication stream
+2026/12/09 20:42:16 INFO Stored 653 blocks of public.pgbench_history on node n2
+SCENARIO-OK
+SCENARIO-OK

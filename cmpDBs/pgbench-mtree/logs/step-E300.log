@@ -1,0 +1,13 @@
+[n1] == 2026-12-09 20:32:25 n1: load stopped
+[n2] == 2026-12-09 20:32:25 n2: load stopped
+pgbm-ace: inactive
+STOP-OK
+21:32:31 n1 0
+21:32:34 n2 0
+[n1] == 2026-12-09 20:32:48 n1: load started: scale 10, 4 clients, rate 300/s, 86400 s
+[n1] Running as unit: pgbm-load.service
+[n2] == 2026-12-09 20:32:48 n2: load started: scale 10, 4 clients, rate 300/s, 86400 s
+[n2] Running as unit: pgbm-load.service
+== 21:32:52 ACE loop started on ctl (/var/log/pgbm/ace-run.log)
+Grafana: http://34.148.204.185:3000  user admin, password: ./grafana.sh
+RUN-OK

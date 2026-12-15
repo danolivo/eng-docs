@@ -1,0 +1,7 @@
+run E300 300 150
+scen Ekill 120 kill-listen
+scen Epause 240 pause-listen 2
+scen Erebuild 90 rebuild pgbench_history
+scen Eupdate 30 update
+scen Ediverge 150 diverge 50
+scen Epkmove 150 pk-move 20

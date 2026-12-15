@@ -1,0 +1,8 @@
+[n2] == 2026-12-09 20:11:04 n2: load stopped
+[n2] == 2026-12-09 20:11:04 n2: load started: scale 10, 8 clients, rate 0/s, 86400 s
+[n2] Running as unit: pgbm-load.service
+[n1] == 2026-12-09 20:11:04 n1: load stopped
+[n1] == 2026-12-09 20:11:04 n1: load started: scale 10, 8 clients, rate 0/s, 86400 s
+[n1] Running as unit: pgbm-load.service
+== 21:11:04 load restarted: rate 0 per node, 8 clients
+RATE-OK
