@@ -1,0 +1,192 @@
+diff --git a/src/backend/optimizer/path/costsize.c b/src/backend/optimizer/path/costsize.c
+index 341330f7ace..fac2b7da373 100644
+--- a/src/backend/optimizer/path/costsize.c
++++ b/src/backend/optimizer/path/costsize.c
+@@ -158,6 +158,8 @@ bool		enable_mergejoin = true;
+ bool		enable_hashjoin = true;
+ bool		enable_gathermerge = true;
+ bool		enable_partitionwise_join = false;
++bool		parallel_nestloop_shared_rescan = true;
++bool		parallel_nestloop_shared_heap_only = false;
+ bool		enable_partitionwise_aggregate = false;
+ bool		enable_parallel_append = true;
+ bool		enable_parallel_hash = true;
+@@ -561,7 +563,8 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
+ 	double		spc_seq_page_cost,
+ 				spc_random_page_cost;
+ 	Cost		min_IO_cost,
+-				max_IO_cost;
++				max_IO_cost,
++				heap_IO_cost;
+ 	QualCost	qpqual_cost;
+ 	Cost		cpu_per_tuple;
+ 	double		tuples_fetched;
+@@ -783,7 +786,11 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
+ 	 */
+ 	csquared = indexCorrelation * indexCorrelation;
+ 
+-	run_cost += max_IO_cost + csquared * (min_IO_cost - max_IO_cost);
++	heap_IO_cost = max_IO_cost + csquared * (min_IO_cost - max_IO_cost);
++	run_cost += heap_IO_cost;
++
++	/* page accesses: not divided among participants of a parallel plan */
++	path->pageaccesscost = indexTotalCost + heap_IO_cost;
+ 
+ 	/*
+ 	 * Estimate CPU costs per tuple.
+@@ -3345,6 +3352,54 @@ cost_group(Path *path, PlannerInfo *root,
+ 	path->total_cost = total_cost;
+ }
+ 
++/*
++ * rescan_shared_cost
++ *	  Part of one rescan of 'path' spent on page accesses.
++ *
++ * This is the part that cost_seqscan() and cost_index() do not divide among
++ * the participants of a partial path.  Must be called after cost_rescan(),
++ * which sets the hit ratio of a Memoize path.  Returns 0 for path types that
++ * do not touch shared pages on a rescan (or that we don't know about yet),
++ * which keeps the plain division for them.
++ */
++static Cost
++rescan_shared_cost(Path *path)
++{
++	switch (path->pathtype)
++	{
++		case T_IndexScan:
++		case T_IndexOnlyScan:
++			{
++				IndexPath  *ipath = (IndexPath *) path;
++
++				/* experiment: heap I/O only, the index descent is divided */
++				if (parallel_nestloop_shared_heap_only)
++					return ipath->pageaccesscost - ipath->indextotalcost;
++				return ipath->pageaccesscost;
++			}
++		case T_SeqScan:
++			{
++				RelOptInfo *rel = path->parent;
++				double		spc_seq_page_cost;
++
++				if (rel->rtekind != RTE_RELATION)
++					return 0;
++				get_tablespace_page_costs(rel->reltablespace, NULL,
++										  &spc_seq_page_cost);
++				return spc_seq_page_cost * rel->pages;
++			}
++		case T_Memoize:
++			{
++				MemoizePath *mpath = (MemoizePath *) path;
++				double		miss_ratio = 1.0 - mpath->est_hit_ratio;
++
++				return Max(miss_ratio, 0.0) * rescan_shared_cost(mpath->subpath);
++			}
++		default:
++			return 0;
++	}
++}
++
+ /*
+  * initial_cost_nestloop
+  *	  Preliminary estimate of the cost of a nestloop join path.
+@@ -3383,6 +3438,7 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
+ 	Cost		inner_rescan_total_cost;
+ 	Cost		inner_run_cost;
+ 	Cost		inner_rescan_run_cost;
++	double		shared_mult = 0.0;
+ 
+ 	/* Count up disabled nodes. */
+ 	disabled_nodes = (extra->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
+@@ -3394,6 +3450,29 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
+ 				&inner_rescan_start_cost,
+ 				&inner_rescan_total_cost);
+ 
++	/*
++	 * In a partial nestloop outer_path_rows is the number of rows each
++	 * participant gets, so charging the rescans per outer row divides them
++	 * among the participants.  That holds for the CPU part of a rescan, but
++	 * not for its page accesses: all participants probe the same shared
++	 * pages.  As cost_seqscan() and cost_index() do for a partial scan,
++	 * charge the page accesses for the rescans done by all participants:
++	 * scale the rescan cost by 1 + (divisor - 1) * shared_fraction.  The
++	 * scaled rescan run cost also goes to final_cost_nestloop, which uses it
++	 * for SEMI/ANTI joins and unique inner sides.
++	 */
++	if (parallel_nestloop_shared_rescan &&
++		outer_path->parallel_workers > 0 && inner_rescan_total_cost > 0)
++	{
++		Cost		shared = rescan_shared_cost(inner_path);
++
++		if (shared > 0)
++			shared_mult = (get_parallel_divisor(outer_path) - 1.0) *
++				Min(shared / inner_rescan_total_cost, 1.0);
++	}
++	inner_rescan_start_cost *= 1.0 + shared_mult;
++	inner_rescan_total_cost *= 1.0 + shared_mult;
++
+ 	/* cost of source data */
+ 
+ 	/*
+diff --git a/src/backend/utils/misc/guc_parameters.dat b/src/backend/utils/misc/guc_parameters.dat
+index f08536af5c3..66c25d99dd0 100644
+--- a/src/backend/utils/misc/guc_parameters.dat
++++ b/src/backend/utils/misc/guc_parameters.dat
+@@ -2335,6 +2335,21 @@
+   boot_val => 'true',
+ },
+ 
++{ name => 'parallel_nestloop_shared_heap_only', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
++  short_desc => 'Experimental: treat only the heap I/O of an inner index rescan as not divisible.',
++  flags => 'GUC_NOT_IN_SAMPLE',
++  variable => 'parallel_nestloop_shared_heap_only',
++  boot_val => 'false',
++},
++
++{ name => 'parallel_nestloop_shared_rescan', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_COST',
++  short_desc => 'Charges page accesses of inner rescans of a partial nested loop for all participants.',
++  long_desc => 'When enabled, only the CPU part of the inner rescans of a partial nested loop is divided among parallel participants, as for parallel scans.',
++  flags => 'GUC_EXPLAIN | GUC_NOT_IN_SAMPLE',
++  variable => 'parallel_nestloop_shared_rescan',
++  boot_val => 'true',
++},
++
+ { name => 'parallel_setup_cost', type => 'real', context => 'PGC_USERSET', group => 'QUERY_TUNING_COST',
+   short_desc => 'Sets the planner\'s estimate of the cost of starting up worker processes for parallel query.',
+   flags => 'GUC_EXPLAIN',
+diff --git a/src/include/nodes/pathnodes.h b/src/include/nodes/pathnodes.h
+index b3c531e7b40..f2ebd6a6caf 100644
+--- a/src/include/nodes/pathnodes.h
++++ b/src/include/nodes/pathnodes.h
+@@ -2070,6 +2070,11 @@ typedef struct Path
+  * we need not recompute them when considering using the same index in a
+  * bitmap index/heap scan (see BitmapHeapPath).  The costs of the IndexPath
+  * itself represent the costs of an IndexScan or IndexOnlyScan plan type.
++ *
++ * 'pageaccesscost' is the part of the scan cost spent on page accesses
++ * (indextotalcost plus the heap I/O).  A partial path does not divide it
++ * among the participants; a partial nestloop needs it to cost the rescans
++ * of a parameterized inner index scan the same way.
+  *----------
+  */
+ typedef struct IndexPath
+@@ -2082,6 +2087,7 @@ typedef struct IndexPath
+ 	ScanDirection indexscandir;
+ 	Cost		indextotalcost;
+ 	Selectivity indexselectivity;
++	Cost		pageaccesscost;
+ } IndexPath;
+ 
+ /*
+diff --git a/src/include/optimizer/cost.h b/src/include/optimizer/cost.h
+index f2fd5d31507..44a973c8ca2 100644
+--- a/src/include/optimizer/cost.h
++++ b/src/include/optimizer/cost.h
+@@ -64,6 +64,8 @@ extern PGDLLIMPORT bool enable_mergejoin;
+ extern PGDLLIMPORT bool enable_hashjoin;
+ extern PGDLLIMPORT bool enable_gathermerge;
+ extern PGDLLIMPORT bool enable_partitionwise_join;
++extern PGDLLIMPORT bool parallel_nestloop_shared_rescan;
++extern PGDLLIMPORT bool parallel_nestloop_shared_heap_only;
+ extern PGDLLIMPORT bool enable_partitionwise_aggregate;
+ extern PGDLLIMPORT bool enable_parallel_append;
+ extern PGDLLIMPORT bool enable_parallel_hash;
